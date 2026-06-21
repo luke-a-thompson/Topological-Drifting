@@ -1,0 +1,181 @@
+"""Canonical Cyreal training/validation/test loops for topological drifting.
+
+Follows the Cyreal producer/transform model: a dataset's ``make_source`` is
+composed with a ``BatchTransform`` into a ``DataLoader``, then iterated with the
+``jit(loader.next)`` convention (see ``cyreal.loader.DataLoader.next``). The loops
+are loss-agnostic; pass any ``loss_fn(model, batch, mask, key) -> scalar``.
+
+``train`` records per-epoch validation loss and serialises the lowest-val model
+to an Equinox artefact; ``load_model`` + ``evaluate`` run the final test on it.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Callable
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import optax
+from jax import Array
+
+from cyreal.loader import DataLoader
+from cyreal.transforms import BatchTransform
+
+from topological_drifting.data.datasets import Ordering, _BaseDataset
+
+Batch = dict[str, Array]
+LossFn = Callable[[eqx.Module, Batch, Array, Array], Array]
+
+
+def make_loader(
+    dataset: _BaseDataset,
+    batch_size: int,
+    *,
+    ordering: Ordering = "shuffle",
+    drop_last: bool = True,
+    pad_last_batch: bool = False,
+) -> DataLoader:
+    """Compose a dataset source with a batch transform into a Cyreal loader."""
+
+    return DataLoader(
+        [
+            dataset.make_source(ordering=ordering),
+            BatchTransform(
+                batch_size=batch_size,
+                drop_last=drop_last,
+                pad_last_batch=pad_last_batch,
+            ),
+        ]
+    )
+
+
+def make_eval_loader(dataset: _BaseDataset, batch_size: int) -> DataLoader:
+    """A deterministic loader that scores every sample exactly once.
+
+    Uses sequential ordering and pads (rather than drops or wraps) the final
+    batch, so the mask marks the padding and aggregation stays exact.
+    """
+
+    return make_loader(
+        dataset,
+        batch_size,
+        ordering="sequential",
+        drop_last=False,
+        pad_last_batch=True,
+    )
+
+
+def save_model(path: str | Path, model: eqx.Module) -> None:
+    """Serialise model leaves to an Equinox artefact."""
+
+    eqx.tree_serialise_leaves(str(path), model)
+
+
+def load_model(path: str | Path, like: eqx.Module) -> eqx.Module:
+    """Load model leaves into a template with the same structure as ``like``."""
+
+    return eqx.tree_deserialise_leaves(str(path), like)
+
+
+def _run_epoch(
+    loader: DataLoader,
+    carry: Any,
+    key: Array,
+    body_fn: Callable[[Any, Batch, Array, Array], tuple[Any, Any]],
+) -> tuple[Any, list[Any]]:
+    """Iterate one epoch with the ``jit(loader.next)`` convention.
+
+    ``body_fn(carry, batch, mask, key) -> (carry, output)`` runs per batch; the
+    threaded carry and the collected outputs are returned. Both training and
+    evaluation share this loop, differing only in their body.
+    """
+
+    next_batch = jax.jit(loader.next)
+    state = loader.init_state(key)
+    outputs: list[Any] = []
+    for _ in range(loader.steps_per_epoch):
+        batch, state, mask = next_batch(state)
+        key, batch_key = jr.split(key)
+        carry, output = body_fn(carry, batch, mask, batch_key)
+        outputs.append(output)
+    return carry, outputs
+
+
+def evaluate(
+    model: eqx.Module,
+    loader: DataLoader,
+    loss_fn: LossFn,
+    *,
+    key: Array,
+) -> float:
+    """Return the mask-weighted mean loss over one pass of ``loader``."""
+
+    eval_loss = eqx.filter_jit(loss_fn)
+
+    def body(carry: tuple[float, float], batch, mask, key):
+        total, count = carry
+        valid = float(jnp.sum(mask))
+        total += float(eval_loss(model, batch, mask, key)) * valid
+        return (total, count + valid), None
+
+    (total, count), _ = _run_epoch(loader, (0.0, 0.0), key, body)
+    return total / max(count, 1.0)
+
+
+def train(
+    model: eqx.Module,
+    loader: DataLoader,
+    loss_fn: LossFn,
+    *,
+    optimizer: optax.GradientTransformation,
+    key: Array,
+    val_loader: DataLoader,
+    test_loader: DataLoader,
+    epochs: int = 1,
+    checkpoint_path: str | Path | None = None,
+) -> tuple[eqx.Module, Any, dict[str, list[float]]]:
+    """Train over ``epochs`` using the canonical Cyreal loop.
+
+    Each epoch runs a train epoch then a validation epoch (both via
+    :func:`_run_epoch`); when a ``checkpoint_path`` is given the lowest-val model
+    is serialised there. After training, the best-val model (the checkpoint if
+    one was written, else the final model) is scored once on ``test_loader``.
+
+    Returns the best-val model, the final optimizer state, and a history dict
+    with per-step ``"train"`` losses and per-epoch ``"val"``/final ``"test"``.
+    """
+
+    opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
+
+    @eqx.filter_jit
+    def step(model, opt_state, batch, mask, key):
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(model, batch, mask, key)
+        updates, opt_state = optimizer.update(grads, opt_state, model)
+        return eqx.apply_updates(model, updates), opt_state, loss
+
+    def body(carry, batch, mask, key):
+        model, opt_state = carry
+        model, opt_state, loss = step(model, opt_state, batch, mask, key)
+        return (model, opt_state), float(loss)
+
+    history: dict[str, list[float]] = {"train": [], "val": [], "test": []}
+    best_val = math.inf
+    for _ in range(epochs):
+        key, epoch_key, val_key = jr.split(key, 3)
+        (model, opt_state), losses = _run_epoch(loader, (model, opt_state), epoch_key, body)
+        history["train"].extend(losses)
+
+        val_loss = evaluate(model, val_loader, loss_fn, key=val_key)
+        history["val"].append(val_loss)
+        if checkpoint_path is not None and val_loss < best_val:
+            best_val = val_loss
+            save_model(checkpoint_path, model)
+
+    best_model = load_model(checkpoint_path, model) if checkpoint_path is not None else model
+    key, test_key = jr.split(key)
+    history["test"].append(evaluate(best_model, test_loader, loss_fn, key=test_key))
+    return best_model, opt_state, history
