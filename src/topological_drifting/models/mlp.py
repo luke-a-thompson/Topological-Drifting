@@ -43,12 +43,5 @@ class MLP(eqx.Module):
 
     def __call__(self, x: Array) -> Array:
         for layer in self.hidden_layers:
-            x = x @ layer.weight.T
-            if layer.bias is not None:
-                x = x + layer.bias
-            x = swiglu(x)
-
-        x = x @ self.output_layer.weight.T
-        if self.output_layer.bias is not None:
-            x = x + self.output_layer.bias
-        return x
+            x = swiglu(layer(x))
+        return self.output_layer(x)

@@ -1,4 +1,4 @@
-from typing import Callable
+from typing import Callable, Protocol
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -6,14 +6,41 @@ import jax.random as jr
 from jax import Array
 
 from topological_drifting.topology import CellComplex
+from topological_drifting.train.groups import Group
+
+SourceSampler = Callable[[Array, int, tuple[int, ...], jnp.dtype], Array]
 
 
-class DriftGeometry:
-    """Domain-specific operations for drifting."""
+class DriftGeometry(Protocol):
+    """Operations the drifting loss requires of a geometry.
 
-    distance: Callable[[Array, Array, float], Array]
-    displacement: Callable[[Array, Array], Array]
-    update: Callable[[Array, Array, float], Array] | None = None
+    ``distance``/``displacement`` build the drift field; ``update`` retracts a
+    tangent drift onto the manifold and ``paired_sq_distance`` measures the
+    squared geodesic gap between paired points.
+    """
+
+    def distance(self, x: Array, y: Array) -> Array: ...
+    def displacement(self, x: Array, y: Array) -> Array: ...
+    def update(self, x: Array, v: Array, step_size: float) -> Array: ...
+    def paired_sq_distance(self, x: Array, y: Array) -> Array: ...
+
+
+class EuclideanGeometry(eqx.Module):
+    """Standard Euclidean geometry for flat signal vectors."""
+
+    def displacement(self, x: Array, y: Array) -> Array:
+        return y[None, ...] - x[:, None, ...]
+
+    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
+        disp = self.displacement(x, y)
+        sq_dist = jnp.sum(jnp.square(disp), axis=tuple(range(2, disp.ndim)))
+        return jnp.sqrt(jnp.maximum(sq_dist, eps))
+
+    def update(self, x: Array, v: Array, step_size: float) -> Array:
+        return x + step_size * v
+
+    def paired_sq_distance(self, x: Array, y: Array) -> Array:
+        return jnp.sum(jnp.square(y - x), axis=tuple(range(1, x.ndim)))
 
 
 def hodge_heat_kernel(laplacian: Array, mass: Array, tau: float) -> Array:
@@ -63,6 +90,36 @@ def sample_heat_gaussian(
     return noise @ sqrt_cov.T
 
 
+def make_heat_gaussian_sampler(
+    laplacian: Array,
+    *,
+    kappa: float = 2.0,
+    mass: Array | None = None,
+) -> SourceSampler:
+    """Return a source sampler drawing ``x0`` from ``N(0, exp(-kappa L))``."""
+
+    laplacian = jnp.asarray(laplacian)
+    mass_array = None if mass is None else jnp.asarray(mass)
+
+    def sampler(
+        key: Array,
+        n_samples: int,
+        sample_shape: tuple[int, ...],
+        dtype: jnp.dtype,
+    ) -> Array:
+        samples = sample_heat_gaussian(
+            key, laplacian, n_samples, kappa=kappa, mass=mass_array
+        )
+        if tuple(samples.shape[1:]) != sample_shape:
+            raise ValueError(
+                f"heat Gaussian sample shape {tuple(samples.shape[1:])} "
+                f"does not match target shape {sample_shape}"
+            )
+        return samples.astype(dtype)
+
+    return sampler
+
+
 def hodge_sobolev_metric(
     laplacian: Array,
     mass: Array,
@@ -87,7 +144,7 @@ class GroupValuedZeroCochainGeometry(eqx.Module):
 
     cell_metric: Array
     smoother: Array
-    group: object = eqx.field(static=True)
+    group: Group = eqx.field(static=True)
     cells: int = eqx.field(static=True)
 
     def __init__(

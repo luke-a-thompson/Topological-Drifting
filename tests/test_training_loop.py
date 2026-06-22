@@ -1,7 +1,10 @@
-"""The canonical Cyreal training loop must run, jit, and optimize."""
+"""The canonical Cyreal training loop must run and jit with drifting losses."""
 
 from __future__ import annotations
 
+from functools import partial
+
+import equinox as eqx
 import jax
 
 jax.config.update("jax_enable_x64", True)
@@ -10,6 +13,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import optax
+from jax import Array
 
 from cyreal.loader import DataLoader
 from cyreal.sources import ArraySource
@@ -17,13 +21,27 @@ from cyreal.transforms import BatchTransform
 
 from topological_drifting.data import BrainDataset
 from topological_drifting.train import (
-    flow_matching_loss,
+    EuclideanGeometry,
+    drifting_loss,
+    drifting_sample_loss,
     load_model,
     make_eval_loader,
     make_loader,
     make_mlp,
     train,
 )
+
+
+class BiasGenerator(eqx.Module):
+    """Tiny generator used to test optimizer plumbing."""
+
+    bias: Array
+
+    def __init__(self, signal_size: int):
+        self.bias = jnp.zeros((signal_size,), dtype=jnp.float32)
+
+    def __call__(self, x: Array) -> Array:
+        return jnp.broadcast_to(self.bias, x.shape)
 
 
 def test_jit_loader_next_yields_stable_batches() -> None:
@@ -47,11 +65,12 @@ def test_train_runs_on_real_dataset() -> None:
     val_loader = make_eval_loader(BrainDataset(split="val"), batch_size=64)
     test_loader = make_eval_loader(BrainDataset(split="test"), batch_size=64)
     model = make_mlp(360, width_size=64, depth=2, key=model_key)
+    loss_fn = partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0)
 
     _model, _opt_state, history = train(
         model,
         loader,
-        flow_matching_loss,
+        loss_fn,
         optimizer=optax.adam(1e-3),
         key=train_key,
         val_loader=val_loader,
@@ -65,38 +84,50 @@ def test_train_runs_on_real_dataset() -> None:
     assert len(history["test"]) == 1 and np.isfinite(history["test"][0])
 
 
-def test_train_optimizes_learnable_target() -> None:
-    """On a constant-velocity target the loop must drive the loss to ~zero."""
+def test_drifting_loss_gradient_moves_samples_toward_positive_set() -> None:
+    """The stop-gradient objective should descend in the computed drift direction."""
 
-    signal_size, n_samples = 16, 2048
-    x0 = jr.normal(jr.PRNGKey(1), (n_samples, signal_size))
-    shift = jr.normal(jr.PRNGKey(2), (signal_size,))
-    x1 = x0 + shift  # velocity = shift, a learnable constant
+    gen = jnp.zeros((8, 3), dtype=jnp.float32)
+    pos = jnp.ones((8, 3), dtype=jnp.float32) * 0.25
+    geometry = EuclideanGeometry()
+
+    def loss(samples):
+        return jnp.mean(drifting_sample_loss(samples, pos, geometry, temp=1.0))
+
+    grad = jax.grad(loss)(gen)
+    drift = -0.5 * grad
+    assert jnp.sum(drift * (pos - gen)) > 0.0
+
+
+def test_train_optimizes_bias_generator_with_drifting_loss() -> None:
+    signal_size, n_samples = 4, 512
+    target = jnp.ones((n_samples, signal_size), dtype=jnp.float32) * 0.25
 
     def synthetic_loader() -> DataLoader:
         return DataLoader(
             [
-                ArraySource({"x0": x0, "x1": x1}, ordering="shuffle"),
+                ArraySource({"x1": target}, ordering="shuffle"),
                 BatchTransform(batch_size=128, drop_last=True),
             ]
         )
 
-    model_key, train_key = jr.split(jr.PRNGKey(0))
-    model = make_mlp(signal_size, width_size=64, depth=2, key=model_key)
+    model = BiasGenerator(signal_size)
+    loss_fn = partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0)
+    initial_distance = float(jnp.linalg.norm(model.bias - target[0]))
 
-    _model, _opt_state, history = train(
+    model, _opt_state, _history = train(
         model,
         synthetic_loader(),
-        flow_matching_loss,
-        optimizer=optax.adam(1e-2),
-        key=train_key,
+        loss_fn,
+        optimizer=optax.adam(5e-2),
+        key=jr.PRNGKey(0),
         val_loader=synthetic_loader(),
         test_loader=synthetic_loader(),
-        epochs=15,
+        epochs=20,
     )
 
-    train_hist = np.asarray(history["train"])
-    assert np.mean(train_hist[-5:]) < 0.05 * np.mean(train_hist[:5])
+    final_distance = float(jnp.linalg.norm(model.bias - target[0]))
+    assert final_distance < initial_distance
 
 
 def test_split_partitions_full_dataset() -> None:
@@ -119,7 +150,7 @@ def test_train_val_test_with_eqx_checkpoint(tmp_path) -> None:
     best_model, _opt_state, history = train(
         model,
         train_loader,
-        flow_matching_loss,
+        partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0),
         optimizer=optax.adam(1e-3),
         key=train_key,
         epochs=3,

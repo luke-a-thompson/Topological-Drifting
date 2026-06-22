@@ -8,9 +8,10 @@ dependencies = [
     "jax[cuda]>=0.10.0",
     "equinox>=0.13.8",
     "cyreal>=0.2.1",
+    "geomloss>=0.2.6",
     "matplotlib>=3.10.0",
-    "torch>=2.12.1",
     "optax>=0.2.8",
+    "torch>=2.12.1",
 ]
 
 [build-system]

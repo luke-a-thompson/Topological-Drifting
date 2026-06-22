@@ -1,8 +1,19 @@
 """Minimal Lie-group operations used by zero-cochain geometries."""
 
+from typing import Protocol
+
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
+
+
+class Group(Protocol):
+    """Minimal Lie-group interface used by zero-cochain geometries."""
+
+    def inverse(self, x: Array) -> Array: ...
+    def multiply(self, lhs: Array, rhs: Array) -> Array: ...
+    def log(self, x: Array) -> Array: ...
+    def exp(self, x: Array) -> Array: ...
 
 
 class EuclideanGroup(eqx.Module):

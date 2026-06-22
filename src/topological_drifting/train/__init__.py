@@ -1,6 +1,17 @@
 """Experiment helpers for topological drifting."""
 
 from topological_drifting.train.factory import make_mlp
+from topological_drifting.train.drift_geometries import (
+    EuclideanGeometry,
+    make_heat_gaussian_sampler,
+)
+from topological_drifting.train.evaluation import (
+    endpoint_wasserstein,
+    evaluate_endpoint_wasserstein,
+    evaluate_single_cell_phate_wasserstein,
+    normalize_probability,
+    sinkhorn_wasserstein,
+)
 from topological_drifting.train.loop import (
     evaluate,
     load_model,
@@ -9,10 +20,17 @@ from topological_drifting.train.loop import (
     save_model,
     train,
 )
-from topological_drifting.train.loss import compute_drift_field, flow_matching_loss
+from topological_drifting.train.loss import (
+    compute_drift_field,
+    drifting_loss,
+    drifting_sample_loss,
+    generate,
+)
 
 __all__ = [
     "make_mlp",
+    "EuclideanGeometry",
+    "make_heat_gaussian_sampler",
     "make_loader",
     "make_eval_loader",
     "train",
@@ -20,5 +38,12 @@ __all__ = [
     "save_model",
     "load_model",
     "compute_drift_field",
-    "flow_matching_loss",
+    "drifting_loss",
+    "drifting_sample_loss",
+    "generate",
+    "sinkhorn_wasserstein",
+    "normalize_probability",
+    "endpoint_wasserstein",
+    "evaluate_endpoint_wasserstein",
+    "evaluate_single_cell_phate_wasserstein",
 ]
