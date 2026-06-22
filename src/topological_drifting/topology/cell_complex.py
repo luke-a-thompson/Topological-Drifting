@@ -17,10 +17,6 @@ import numpy as np
 from jax import Array
 
 
-def _as_float_array(value: Array | np.ndarray | Sequence[float]) -> Array:
-    return jnp.asarray(value, dtype=jnp.float32)
-
-
 def _apply_left(matrix: Array, x: Array) -> Array:
     """Apply ``matrix`` to the cell axis of a cochain tensor."""
 
@@ -47,8 +43,13 @@ class CellComplex:
 
     def __post_init__(self) -> None:
         cell_counts = {int(k): int(v) for k, v in self.cell_counts.items()}
-        incidence = {int(k): _as_float_array(v) for k, v in self.incidence.items()}
-        mass = {int(k): _as_float_array(v) for k, v in self.mass.items()}
+        incidence = {
+            int(k): jnp.asarray(v, dtype=jnp.float32)
+            for k, v in self.incidence.items()
+        }
+        mass = {
+            int(k): jnp.asarray(v, dtype=jnp.float32) for k, v in self.mass.items()
+        }
 
         for k, count in cell_counts.items():
             if count < 1:
@@ -87,11 +88,7 @@ class CellComplex:
         return cls(
             cell_counts={0: num_cells},
             incidence={},
-            mass={
-                0: _as_float_array(
-                    np.ones(num_cells, dtype=np.float32) if mass is None else mass
-                )
-            },
+            mass={0: np.ones(num_cells, dtype=np.float32) if mass is None else mass},
         )
 
     @classmethod
@@ -128,18 +125,14 @@ class CellComplex:
 
         return cls(
             cell_counts={0: num_nodes, 1: int(edges_np.shape[0])},
-            incidence={1: jnp.asarray(boundary)},
+            incidence={1: boundary},
             mass={
-                0: _as_float_array(
-                    np.ones(num_nodes, dtype=np.float32)
-                    if node_mass is None
-                    else node_mass
-                ),
-                1: _as_float_array(
-                    np.ones(edges_np.shape[0], dtype=np.float32)
-                    if edge_mass is None
-                    else edge_mass
-                ),
+                0: np.ones(num_nodes, dtype=np.float32)
+                if node_mass is None
+                else node_mass,
+                1: np.ones(edges_np.shape[0], dtype=np.float32)
+                if edge_mass is None
+                else edge_mass,
             },
         )
 
@@ -191,13 +184,13 @@ class CellComplex:
                     face = simplex[:delete_idx] + simplex[delete_idx + 1 :]
                     sign = -1.0 if delete_idx % 2 else 1.0
                     boundary[cell_index[rank - 1][face], col] = sign
-            incidence[rank] = jnp.asarray(boundary)
+            incidence[rank] = boundary
 
         mass_by_rank = {}
         supplied_mass = {} if mass is None else dict(mass)
         for rank, count in cell_counts.items():
-            mass_by_rank[rank] = _as_float_array(
-                supplied_mass.get(rank, np.ones(count, dtype=np.float32))
+            mass_by_rank[rank] = supplied_mass.get(
+                rank, np.ones(count, dtype=np.float32)
             )
 
         return cls(cell_counts=cell_counts, incidence=incidence, mass=mass_by_rank)
