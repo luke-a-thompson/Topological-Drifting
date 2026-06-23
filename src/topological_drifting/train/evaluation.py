@@ -13,7 +13,7 @@ one place rather than being re-derived here.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import jax
 import jax.random as jr
@@ -130,6 +130,7 @@ def endpoint_wasserstein(
     source: str | None = "x0",
     target: str = "x1",
     sampler: SourceSampler | None = None,
+    output_transform: Callable[[Any], Any] | None = None,
     blur: float = 0.05,
     backend: str = "auto",
 ) -> dict[str, float]:
@@ -142,6 +143,9 @@ def endpoint_wasserstein(
     pred, target_array = generate(
         model, batch, key, target=target, source=source, sampler=sampler
     )
+    if output_transform is not None:
+        pred = output_transform(pred)
+        target_array = output_transform(target_array)
     valid = np.asarray(mask).astype(bool)
     return sinkhorn_wasserstein(
         np.asarray(pred)[valid],
@@ -159,6 +163,7 @@ def evaluate_endpoint_wasserstein(
     source: str | None = "x0",
     target: str = "x1",
     sampler: SourceSampler | None = None,
+    output_transform: Callable[[Any], Any] | None = None,
     n_samples: int = 512,
     repeats: int = 16,
     blur: float = 0.05,
@@ -191,6 +196,7 @@ def evaluate_endpoint_wasserstein(
                 source=source,
                 target=target,
                 sampler=sampler,
+                output_transform=output_transform,
                 blur=blur,
                 backend=backend,
             )

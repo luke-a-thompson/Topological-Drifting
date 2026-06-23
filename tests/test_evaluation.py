@@ -60,6 +60,29 @@ def test_endpoint_metric_drops_padded_rows(monkeypatch) -> None:
     assert captured["shapes"] == ((2, 2), (2, 2))
 
 
+def test_endpoint_metric_applies_output_transform(monkeypatch) -> None:
+    captured = {}
+
+    def fake_metric(pred, target, **_kwargs):
+        captured["pred"] = np.asarray(pred)
+        captured["target"] = np.asarray(target)
+        return {"w1": 0.0, "sqrt_w2": 0.0}
+
+    monkeypatch.setattr(evaluation, "sinkhorn_wasserstein", fake_metric)
+
+    batch = {"x0": jnp.zeros((1, 2)), "x1": jnp.ones((1, 2))}
+    evaluation.endpoint_wasserstein(
+        ShiftModel(),
+        batch,
+        jnp.asarray([True]),
+        jr.PRNGKey(0),
+        output_transform=lambda array: np.asarray(array) + 10.0,
+    )
+
+    assert np.allclose(captured["pred"], [[11.0, 11.0]])
+    assert np.allclose(captured["target"], [[11.0, 11.0]])
+
+
 def test_endpoint_evaluation_runs_over_loader(monkeypatch) -> None:
     calls = []
 

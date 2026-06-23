@@ -22,14 +22,16 @@ from cyreal.transforms import BatchTransform
 from topological_drifting.data import BrainDataset
 from topological_drifting.train import (
     EuclideanGeometry,
+    HodgeCochainGeometry,
     drifting_loss,
     drifting_sample_loss,
     load_model,
     make_eval_loader,
     make_loader,
-    make_mlp,
+    make_residual_nn,
     train,
 )
+from topological_drifting.topology import graph_laplacian
 
 
 class BiasGenerator(eqx.Module):
@@ -42,6 +44,13 @@ class BiasGenerator(eqx.Module):
 
     def __call__(self, x: Array) -> Array:
         return jnp.broadcast_to(self.bias, x.shape)
+
+
+class ScalarWeight(eqx.Module):
+    weight: Array
+
+    def __init__(self, value: float):
+        self.weight = jnp.asarray(value, dtype=jnp.float32)
 
 
 def test_jit_loader_next_yields_stable_batches() -> None:
@@ -64,10 +73,10 @@ def test_train_runs_on_real_dataset() -> None:
     loader = make_loader(BrainDataset(split="train"), batch_size=64)
     val_loader = make_eval_loader(BrainDataset(split="val"), batch_size=64)
     test_loader = make_eval_loader(BrainDataset(split="test"), batch_size=64)
-    model = make_mlp(360, width_size=64, depth=2, key=model_key)
+    model = make_residual_nn(360, width_size=64, depth=2, key=model_key)
     loss_fn = partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0)
 
-    _model, _opt_state, history = train(
+    _model, _final_model, _opt_state, history = train(
         model,
         loader,
         loss_fn,
@@ -82,6 +91,7 @@ def test_train_runs_on_real_dataset() -> None:
     assert np.isfinite(history["train"]).all()
     assert len(history["val"]) == 2
     assert len(history["test"]) == 1 and np.isfinite(history["test"][0])
+    assert len(history["test_final"]) == 1 and np.isfinite(history["test_final"][0])
 
 
 def test_drifting_loss_gradient_moves_samples_toward_positive_set() -> None:
@@ -97,6 +107,46 @@ def test_drifting_loss_gradient_moves_samples_toward_positive_set() -> None:
     grad = jax.grad(loss)(gen)
     drift = -0.5 * grad
     assert jnp.sum(drift * (pos - gen)) > 0.0
+
+
+def test_drifting_loss_accepts_multiple_temperatures() -> None:
+    gen = jnp.zeros((8, 3), dtype=jnp.float32)
+    pos = jnp.ones((8, 3), dtype=jnp.float32) * 0.25
+    geometry = EuclideanGeometry()
+
+    loss = jnp.mean(
+        drifting_sample_loss(gen, pos, geometry, temps=(0.5, 1.0, 2.0))
+    )
+
+    assert np.isfinite(float(loss))
+    assert float(loss) > 0.0
+
+
+def test_hodge_geometry_matches_euclidean_when_unweighted() -> None:
+    adjacency = jnp.asarray(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=jnp.float32,
+    )
+    laplacian = graph_laplacian(adjacency, "comb_unnorm")
+    hodge = HodgeCochainGeometry(laplacian, metric_alpha=0.0, smooth_tau=0.0)
+    euclidean = EuclideanGeometry()
+    x = jnp.asarray([[0.0, 1.0, 2.0, 3.0], [1.0, 1.0, 1.0, 1.0]], dtype=jnp.float32)
+    y = jnp.asarray([[0.0, 0.0, 0.0, 0.0], [3.0, 2.0, 1.0, 0.0]], dtype=jnp.float32)
+
+    assert np.allclose(hodge.distance(x, y), euclidean.distance(x, y), atol=1e-6)
+    assert np.allclose(
+        hodge.displacement(x, y), euclidean.displacement(x, y), atol=1e-6
+    )
+    assert np.allclose(
+        hodge.paired_sq_distance(x, y),
+        euclidean.paired_sq_distance(x, y),
+        atol=1e-6,
+    )
 
 
 def test_train_optimizes_bias_generator_with_drifting_loss() -> None:
@@ -115,7 +165,7 @@ def test_train_optimizes_bias_generator_with_drifting_loss() -> None:
     loss_fn = partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0)
     initial_distance = float(jnp.linalg.norm(model.bias - target[0]))
 
-    model, _opt_state, _history = train(
+    model, _final_model, _opt_state, _history = train(
         model,
         synthetic_loader(),
         loss_fn,
@@ -144,10 +194,10 @@ def test_train_val_test_with_eqx_checkpoint(tmp_path) -> None:
     val_loader = make_eval_loader(BrainDataset(split="val"), batch_size=64)
     test_loader = make_eval_loader(BrainDataset(split="test"), batch_size=64)
 
-    model = make_mlp(360, key=model_key, **config)
+    model = make_residual_nn(360, key=model_key, **config)
     checkpoint = tmp_path / "best.eqx"
 
-    best_model, _opt_state, history = train(
+    best_model, final_model, _opt_state, history = train(
         model,
         train_loader,
         partial(drifting_loss, geometry=EuclideanGeometry(), temp=1.0),
@@ -160,9 +210,75 @@ def test_train_val_test_with_eqx_checkpoint(tmp_path) -> None:
     )
 
     assert len(history["val"]) == 3
+    assert history["best_epoch"] and 0 <= history["best_epoch"][0] < 3
     assert len(history["test"]) == 1 and np.isfinite(history["test"][0])
+    assert len(history["test_final"]) == 1 and np.isfinite(history["test_final"][0])
     assert checkpoint.exists()  # a best-val model was serialised
+    assert isinstance(final_model, type(best_model))
 
     # train returns the loaded lowest-val artefact, not the final-epoch model.
-    reloaded = load_model(checkpoint, make_mlp(360, key=model_key, **config))
+    reloaded = load_model(checkpoint, make_residual_nn(360, key=model_key, **config))
     assert np.array_equal(best_model.output_layer.weight, reloaded.output_layer.weight)
+
+
+def test_train_returns_best_val_model_without_checkpoint() -> None:
+    target = jnp.zeros((1, 1), dtype=jnp.float32)
+    loader = DataLoader(
+        [
+            ArraySource({"x1": target}, ordering="sequential"),
+            BatchTransform(batch_size=1, drop_last=True),
+        ]
+    )
+
+    def loss_fn(model, _batch, _mask, _key):
+        return jnp.square(model.weight)
+
+    best_model, final_model, _opt_state, history = train(
+        ScalarWeight(0.1),
+        loader,
+        loss_fn,
+        optimizer=optax.sgd(2.0),
+        key=jr.PRNGKey(0),
+        epochs=2,
+        val_loader=loader,
+        test_loader=loader,
+    )
+
+    assert history["best_epoch"] == [0]
+    assert np.isclose(float(best_model.weight), -0.3)
+    assert np.isclose(float(final_model.weight), 0.9)
+    assert np.isclose(history["test"][0], history["val"][0])
+    assert np.isclose(history["test_final"][0], history["val"][-1])
+
+
+def test_train_reloads_best_val_checkpoint(tmp_path) -> None:
+    target = jnp.zeros((1, 1), dtype=jnp.float32)
+    loader = DataLoader(
+        [
+            ArraySource({"x1": target}, ordering="sequential"),
+            BatchTransform(batch_size=1, drop_last=True),
+        ]
+    )
+    checkpoint = tmp_path / "best.eqx"
+
+    def loss_fn(model, _batch, _mask, _key):
+        return jnp.square(model.weight)
+
+    best_model, final_model, _opt_state, history = train(
+        ScalarWeight(0.1),
+        loader,
+        loss_fn,
+        optimizer=optax.sgd(2.0),
+        key=jr.PRNGKey(0),
+        epochs=2,
+        val_loader=loader,
+        test_loader=loader,
+        checkpoint_path=checkpoint,
+    )
+
+    assert history["best_epoch"] == [0]
+    assert np.isclose(float(best_model.weight), -0.3)
+    assert np.isclose(float(final_model.weight), 0.9)
+    assert np.isclose(history["test"][0], history["val"][0])
+    assert np.isclose(history["test_final"][0], history["val"][-1])
+    assert np.isclose(float(load_model(checkpoint, ScalarWeight(0.0)).weight), -0.3)

@@ -9,16 +9,16 @@ from __future__ import annotations
 
 from jax import Array
 
-from topological_drifting.models import MLP
+from topological_drifting.models import ResidualNN
 
 
-def make_mlp(
+def make_residual_nn(
     signal_size: int,
     *,
     width_size: int = 256,
     depth: int = 3,
     key: Array,
-) -> MLP:
-    """Build an MLP drift model for a domain with ``signal_size`` cells."""
+) -> ResidualNN:
+    """Build a residual drift model for a domain with ``signal_size`` cells."""
 
-    return MLP(signal_size, signal_size, width_size, depth, key=key)
+    return ResidualNN(signal_size, signal_size, width_size, depth, key=key)

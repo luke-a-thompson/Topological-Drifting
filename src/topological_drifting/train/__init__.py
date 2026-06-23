@@ -1,8 +1,9 @@
 """Experiment helpers for topological drifting."""
 
-from topological_drifting.train.factory import make_mlp
+from topological_drifting.train.factory import make_residual_nn
 from topological_drifting.train.drift_geometries import (
     EuclideanGeometry,
+    HodgeCochainGeometry,
     make_heat_gaussian_sampler,
 )
 from topological_drifting.train.evaluation import (
@@ -11,6 +12,16 @@ from topological_drifting.train.evaluation import (
     evaluate_single_cell_phate_wasserstein,
     normalize_probability,
     sinkhorn_wasserstein,
+)
+from topological_drifting.train.experiments import (
+    EXPERIMENTS,
+    ExperimentName,
+    ExperimentSpec,
+    GeometryKind,
+    ModelKind,
+    TaskKind,
+    make_experiment_geometry,
+    resolve_experiment,
 )
 from topological_drifting.train.loop import (
     evaluate,
@@ -28,9 +39,18 @@ from topological_drifting.train.loss import (
 )
 
 __all__ = [
-    "make_mlp",
+    "make_residual_nn",
     "EuclideanGeometry",
+    "HodgeCochainGeometry",
     "make_heat_gaussian_sampler",
+    "ExperimentName",
+    "TaskKind",
+    "ModelKind",
+    "ExperimentSpec",
+    "EXPERIMENTS",
+    "GeometryKind",
+    "make_experiment_geometry",
+    "resolve_experiment",
     "make_loader",
     "make_eval_loader",
     "train",

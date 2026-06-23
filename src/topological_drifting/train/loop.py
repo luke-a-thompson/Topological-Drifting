@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import optax
 from jax import Array
+from tqdm.auto import tqdm
 
 from cyreal.loader import DataLoader
 from cyreal.transforms import BatchTransform
@@ -86,6 +87,10 @@ def _run_epoch(
     carry: Any,
     key: Array,
     body_fn: Callable[[Any, Batch, Array, Array], tuple[Any, Any]],
+    *,
+    progress_desc: str | None = None,
+    progress_position: int = 0,
+    progress_leave: bool = True,
 ) -> tuple[Any, list[Any]]:
     """Iterate one epoch with the ``jit(loader.next)`` convention.
 
@@ -97,7 +102,15 @@ def _run_epoch(
     next_batch = jax.jit(loader.next)
     state = loader.init_state(key)
     outputs: list[Any] = []
-    for _ in range(loader.steps_per_epoch):
+    steps = range(loader.steps_per_epoch)
+    if progress_desc is not None:
+        steps = tqdm(
+            steps,
+            desc=progress_desc,
+            position=progress_position,
+            leave=progress_leave,
+        )
+    for _ in steps:
         batch, state, mask = next_batch(state)
         key, batch_key = jr.split(key)
         carry, output = body_fn(carry, batch, mask, batch_key)
@@ -137,16 +150,17 @@ def train(
     test_loader: DataLoader,
     epochs: int = 1,
     checkpoint_path: str | Path | None = None,
-) -> tuple[eqx.Module, Any, dict[str, list[float]]]:
+    progress: bool = False,
+) -> tuple[eqx.Module, eqx.Module, Any, dict[str, list[float]]]:
     """Train over ``epochs`` using the canonical Cyreal loop.
 
     Each epoch runs a train epoch then a validation epoch (both via
     :func:`_run_epoch`); when a ``checkpoint_path`` is given the lowest-val model
-    is serialised there. After training, the best-val model (the checkpoint if
-    one was written, else the final model) is scored once on ``test_loader``.
+    is serialised there. After training, the lowest-val model and final-epoch
+    model are scored once on ``test_loader``.
 
-    Returns the best-val model, the final optimizer state, and a history dict
-    with per-step ``"train"`` losses and per-epoch ``"val"``/final ``"test"``.
+    Returns the best-val model, final-epoch model, final optimizer state, and a
+    history dict with per-step ``"train"`` losses plus validation/test losses.
     """
 
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
@@ -162,20 +176,50 @@ def train(
         model, opt_state, loss = step(model, opt_state, batch, mask, key)
         return (model, opt_state), float(loss)
 
-    history: dict[str, list[float]] = {"train": [], "val": [], "test": []}
+    history: dict[str, list[float]] = {
+        "train": [],
+        "val": [],
+        "test": [],
+        "test_final": [],
+        "best_epoch": [],
+    }
     best_val = math.inf
-    for _ in range(epochs):
+    best_epoch = -1
+    best_model = model
+    epoch_steps = range(epochs)
+    if progress:
+        epoch_steps = tqdm(epoch_steps, desc="epochs", position=0)
+    for epoch in epoch_steps:
         key, epoch_key, val_key = jr.split(key, 3)
-        (model, opt_state), losses = _run_epoch(loader, (model, opt_state), epoch_key, body)
+        (model, opt_state), losses = _run_epoch(
+            loader,
+            (model, opt_state),
+            epoch_key,
+            body,
+            progress_desc="batches" if progress else None,
+            progress_position=1,
+            progress_leave=False,
+        )
         history["train"].extend(losses)
 
         val_loss = evaluate(model, val_loader, loss_fn, key=val_key)
         history["val"].append(val_loss)
-        if checkpoint_path is not None and val_loss < best_val:
+        if progress:
+            epoch_steps.set_postfix(train=losses[-1], val=val_loss)
+        if val_loss < best_val:
             best_val = val_loss
-            save_model(checkpoint_path, model)
+            best_epoch = epoch
+            best_model = model
+            if checkpoint_path is not None:
+                save_model(checkpoint_path, model)
 
-    best_model = load_model(checkpoint_path, model) if checkpoint_path is not None else model
+    final_model = model
+    if checkpoint_path is not None:
+        best_model = load_model(checkpoint_path, final_model)
     key, test_key = jr.split(key)
     history["test"].append(evaluate(best_model, test_loader, loss_fn, key=test_key))
-    return best_model, opt_state, history
+    history["test_final"].append(
+        evaluate(final_model, test_loader, loss_fn, key=test_key)
+    )
+    history["best_epoch"].append(best_epoch)
+    return best_model, final_model, opt_state, history

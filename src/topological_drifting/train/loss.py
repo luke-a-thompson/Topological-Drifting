@@ -45,6 +45,8 @@ def compute_drift_field(
     temp: float = 0.05,
     eps: float = 1e-12,
     mask: Array | None = None,
+    normalize_distances: bool = False,
+    kernel_normalization: str = "joint",
 ) -> Array:
     """Compute V_pq(x) using a pluggable geometry.
 
@@ -55,6 +57,8 @@ def compute_drift_field(
 
     n_x = x_bd.shape[0]
     n_neg = yneg_bd.shape[0]
+    if kernel_normalization not in {"joint", "y", "xy"}:
+        raise ValueError("kernel_normalization must be one of: 'joint', 'y', 'xy'.")
 
     targets = jnp.concatenate([yneg_bd, ypos_bd], axis=0)
 
@@ -67,6 +71,35 @@ def compute_drift_field(
     if n_x == n_neg:
         self_mask = jnp.eye(n_x, n_neg, dtype=bool)
         dist = dist.at[:, :n_neg].set(jnp.where(self_mask, jnp.inf, dist[:, :n_neg]))
+
+    if normalize_distances:
+        finite = jnp.isfinite(dist)
+        distance_scale = jnp.sum(jnp.where(finite, dist, 0.0)) / jnp.maximum(
+            jnp.sum(finite), 1
+        )
+        dist = dist / jnp.maximum(jax.lax.stop_gradient(distance_scale), eps)
+
+    if kernel_normalization in {"y", "xy"}:
+        valid = jnp.isfinite(dist)
+        logits = -dist / temp
+        row_kernel = _masked_softmax(logits, valid, axis=1)
+        if kernel_normalization == "xy":
+            normalized_kernel = row_kernel * _masked_softmax(logits, valid, axis=0)
+        else:
+            normalized_kernel = row_kernel
+        k_neg = normalized_kernel[:, :n_neg]
+        k_pos = normalized_kernel[:, n_neg:]
+
+        pos_coeff = k_pos * jnp.sum(k_neg, axis=-1, keepdims=True)
+        neg_coeff = k_neg * jnp.sum(k_pos, axis=-1, keepdims=True)
+
+        disp = geometry.displacement(x_bd, targets)
+        disp_neg = disp[:, :n_neg]
+        disp_pos = disp[:, n_neg:]
+
+        return jnp.einsum("bn,bn...->b...", pos_coeff, disp_pos) - jnp.einsum(
+            "bn,bn...->b...", neg_coeff, disp_neg
+        )
 
     kernel = jnp.exp(-dist / temp)
 
@@ -90,6 +123,16 @@ def compute_drift_field(
     )
 
 
+def _masked_softmax(logits: Array, valid: Array, *, axis: int) -> Array:
+    """Softmax over valid entries, returning zero for fully masked slices."""
+
+    any_valid = jnp.any(valid, axis=axis, keepdims=True)
+    masked_logits = jnp.where(valid, logits, -jnp.inf)
+    masked_logits = jnp.where(any_valid, masked_logits, 0.0)
+    weights = jax.nn.softmax(masked_logits, axis=axis)
+    return jnp.where(valid & any_valid, weights, 0.0)
+
+
 def drifting_sample_loss(
     gen: Array,
     pos: Array,
@@ -97,6 +140,11 @@ def drifting_sample_loss(
     *,
     mask: Array | None = None,
     temp: float = 0.05,
+    temps: tuple[float, ...] | None = None,
+    normalize_distances: bool = False,
+    kernel_normalization: str = "joint",
+    normalize_drift: bool = False,
+    eps: float = 1e-12,
 ) -> Array:
     """Return per-sample stop-gradient drifting losses.
 
@@ -106,7 +154,47 @@ def drifting_sample_loss(
     Euclidean geometry this reduces to ``||V(gen)||^2``.
     """
 
-    drift = compute_drift_field(gen, pos, gen, geometry, temp=temp, mask=mask)
+    def normalize(field: Array) -> Array:
+        drift_target = geometry.update(gen, field, 1.0)
+        sq_norm = geometry.paired_sq_distance(gen, drift_target)
+        if mask is None:
+            drift_scale = jnp.sqrt(jnp.mean(sq_norm) + eps)
+        else:
+            weight = mask.astype(sq_norm.dtype)
+            drift_scale = jnp.sqrt(
+                jnp.sum(sq_norm * weight) / jnp.maximum(jnp.sum(weight), 1.0) + eps
+            )
+        return field / jax.lax.stop_gradient(drift_scale)
+
+    if temps is None:
+        drift = compute_drift_field(
+            gen,
+            pos,
+            gen,
+            geometry,
+            temp=temp,
+            mask=mask,
+            normalize_distances=normalize_distances,
+            kernel_normalization=kernel_normalization,
+        )
+        if normalize_drift:
+            drift = normalize(drift)
+    else:
+        drift = jnp.zeros_like(gen)
+        for drift_temp in temps:
+            field = compute_drift_field(
+                gen,
+                pos,
+                gen,
+                geometry,
+                temp=drift_temp,
+                mask=mask,
+                normalize_distances=normalize_distances,
+                kernel_normalization=kernel_normalization,
+            )
+            if normalize_drift:
+                field = normalize(field)
+            drift = drift + field
     target = jax.lax.stop_gradient(geometry.update(gen, drift, 1.0))
     return geometry.paired_sq_distance(gen, target)
 
@@ -121,7 +209,11 @@ def drifting_loss(
     target: str = "x1",
     source: str | None = None,
     temp: float = 0.05,
+    temps: tuple[float, ...] | None = None,
     noise_scale: float = 1.0,
+    normalize_distances: bool = False,
+    kernel_normalization: str = "joint",
+    normalize_drift: bool = False,
 ) -> Array:
     """Mask-aware drifting loss for an Equinox generator.
 
@@ -132,6 +224,16 @@ def drifting_loss(
     gen, pos = generate(
         model, batch, key, target=target, source=source, noise_scale=noise_scale
     )
-    per_sample = drifting_sample_loss(gen, pos, geometry, mask=mask, temp=temp)
+    per_sample = drifting_sample_loss(
+        gen,
+        pos,
+        geometry,
+        mask=mask,
+        temp=temp,
+        temps=temps,
+        normalize_distances=normalize_distances,
+        kernel_normalization=kernel_normalization,
+        normalize_drift=normalize_drift,
+    )
     weight = mask.astype(per_sample.dtype)
     return jnp.sum(per_sample * weight) / jnp.maximum(jnp.sum(weight), 1.0)

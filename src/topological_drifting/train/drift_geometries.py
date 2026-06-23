@@ -43,6 +43,77 @@ class EuclideanGeometry(eqx.Module):
         return jnp.sum(jnp.square(y - x), axis=tuple(range(1, x.ndim)))
 
 
+class HodgeCochainGeometry(eqx.Module):
+    """Topology-aware Euclidean geometry for real-valued rank-k cochains.
+
+    Signals may be scalar cochains with shape ``[batch, n_cells]`` or
+    multi-channel cochains with shape ``[batch, n_cells, ...]``. The update stays
+    Euclidean, while distances and paired gaps are measured with a Hodge/Sobolev
+    metric and drift displacements can be heat-smoothed over the cell axis.
+    """
+
+    cell_metric: Array
+    smoother: Array
+    cells: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        laplacian: Array,
+        *,
+        mass: Array | None = None,
+        metric_alpha: float = 0.1,
+        smooth_tau: float = 0.5,
+    ):
+        laplacian = jnp.asarray(laplacian, dtype=jnp.float32)
+        self.cells = int(laplacian.shape[0])
+        if laplacian.shape != (self.cells, self.cells):
+            raise ValueError("laplacian must be a square [n_cells, n_cells] array.")
+        if mass is None:
+            mass = jnp.ones((self.cells,), dtype=laplacian.dtype)
+        else:
+            mass = jnp.asarray(mass, dtype=laplacian.dtype)
+        self.cell_metric = hodge_sobolev_metric(laplacian, mass, metric_alpha)
+        self.smoother = hodge_heat_kernel(laplacian, mass, smooth_tau)
+
+    def _cell_axis(self, x: Array) -> int:
+        if x.shape[-1] == self.cells:
+            return x.ndim - 1
+        if x.ndim >= 2 and x.shape[-2] == self.cells:
+            return x.ndim - 2
+        raise ValueError(
+            f"expected a cochain axis of length {self.cells}, got shape {x.shape}"
+        )
+
+    def _apply_cell_matrix(self, matrix: Array, x: Array) -> Array:
+        cell_axis = self._cell_axis(x)
+        moved = jnp.moveaxis(x, cell_axis, -1)
+        applied = jnp.einsum("cd,...d->...c", matrix, moved)
+        return jnp.moveaxis(applied, -1, cell_axis)
+
+    def _sq_norm(self, tangent: Array, *, leading_ndim: int) -> Array:
+        cell_axis = self._cell_axis(tangent)
+        moved = jnp.moveaxis(tangent, cell_axis, -1)
+        sq = jnp.einsum("...c,cd,...d->...", moved, self.cell_metric, moved)
+        if sq.ndim > leading_ndim:
+            sq = jnp.sum(sq, axis=tuple(range(leading_ndim, sq.ndim)))
+        return sq
+
+    def displacement(self, x: Array, y: Array) -> Array:
+        disp = y[None, ...] - x[:, None, ...]
+        return self._apply_cell_matrix(self.smoother, disp)
+
+    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
+        disp = y[None, ...] - x[:, None, ...]
+        sq_dist = self._sq_norm(disp, leading_ndim=2)
+        return jnp.sqrt(jnp.maximum(sq_dist, eps))
+
+    def update(self, x: Array, v: Array, step_size: float) -> Array:
+        return x + step_size * v
+
+    def paired_sq_distance(self, x: Array, y: Array) -> Array:
+        return self._sq_norm(y - x, leading_ndim=1)
+
+
 def hodge_heat_kernel(laplacian: Array, mass: Array, tau: float) -> Array:
     """Build ``exp(-tau Delta)`` for a diagonal-Hodge Laplacian."""
 

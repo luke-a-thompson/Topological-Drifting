@@ -278,7 +278,7 @@ def load_array_dict(
     if name == "traffic":
         return {"x1": load_traffic_data(data_root)}
     if name == "ocean_pacific":
-        return {"x": load_ocean_pacific_data(data_root)}
+        return {"x1": load_ocean_pacific_data(data_root)}
     raise ValueError(f"Unknown dataset: {name}")
 
 
@@ -367,6 +367,34 @@ class BrainDataset(_BaseDataset):
     NAME: ClassVar[DatasetName] = "brain"
     LAPLACIANS: ClassVar[tuple[str, ...]] = ("comb_unnorm", "comb", "sym", "rw")
 
+    def __init__(
+        self,
+        data_root: str | Path | None = None,
+        fields: tuple[str, ...] | None = None,
+        *,
+        split: Split | None = None,
+        train_fraction: float = 0.8,
+        val_fraction: float = 0.1,
+        spectral: bool = False,
+        laplacian_kind: GraphKind = "default",
+    ) -> None:
+        self._spectral_eigenvectors: np.ndarray | None = None
+        super().__init__(
+            data_root=data_root,
+            fields=fields,
+            split=split,
+            train_fraction=train_fraction,
+            val_fraction=val_fraction,
+        )
+        if spectral:
+            laplacian = self.laplacian(laplacian_kind)
+            _eigvals, eigenvectors = np.linalg.eigh(0.5 * (laplacian + laplacian.T))
+            self._spectral_eigenvectors = eigenvectors
+            self._arrays = {
+                name: _to_host_jax_array(np.asarray(array) @ eigenvectors)
+                for name, array in self._arrays.items()
+            }
+
     def laplacian(self, kind: GraphKind = "default") -> np.ndarray:
         if kind == "default":
             kind = "sym"
@@ -380,6 +408,11 @@ class BrainDataset(_BaseDataset):
     @property
     def centroids(self) -> np.ndarray:
         return load_brain_regions_centroids(self.data_root)
+
+    def inverse_transform(self, array: np.ndarray | jax.Array) -> np.ndarray:
+        if self._spectral_eigenvectors is None:
+            return np.asarray(array)
+        return np.asarray(array) @ self._spectral_eigenvectors.T
 
 
 class EarthquakesDataset(_BaseDataset):
