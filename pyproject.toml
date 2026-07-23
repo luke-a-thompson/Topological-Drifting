@@ -18,6 +18,8 @@ dependencies = [
 [project.scripts]
 train = "topological_drifting.cli.train:main"
 inference-time = "topological_drifting.cli.inference_time:main"
+paper-experiments = "topological_drifting.cli.paper_experiments:main"
+paper-baselines = "topological_drifting.cli.paper_baselines:main"
 
 [build-system]
 requires = ["uv_build>=0.11.7,<0.12.0"]
