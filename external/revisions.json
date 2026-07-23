@@ -1,0 +1,14 @@
+{
+  "topological_flow_matching": {
+    "repository": "https://github.com/KacperWyrwal/topological-flow-matching.git",
+    "revision": "50fac00142595375a72b893b7fd6b40691debe21",
+    "revision_date": "2025-11-25T15:03:56Z"
+  },
+  "topological_schrodinger_bridge_matching": {
+    "repository": "https://github.com/cookbook-ms/topological_SB_matching.git",
+    "revision": "80f82bb33ecdf0795b8db8f5d251478df92ee46b",
+    "revision_date": "2025-08-13T12:46:27+02:00",
+    "tfm_cited_revision": "7558367c1847b0b274ca006796ef28e3e809da01",
+    "revision_note": "Current revision adds loader fixes and the Pacific ocean data missing from the TFM-cited revision."
+  }
+}

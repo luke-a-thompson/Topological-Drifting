@@ -209,6 +209,12 @@ tempCodeRunnerFile.py
 # PyPI configuration file
 .pypirc
 
+# External reference implementations and generated benchmark state
+/external/sources/
+/external/**/results/
+/external/**/checkpoints/
+/paper_results/
+
 # Marimo
 marimo/_static/
 marimo/_lsp/

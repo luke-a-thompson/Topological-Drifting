@@ -1,0 +1,171 @@
+{
+  "baseline": "topological_flow_matching",
+  "configuration": {
+    "data": {
+      "dir": "datasets/brain",
+      "name": "brain",
+      "task": "empirical_to_empirical",
+      "test_size": 0.2
+    },
+    "frame": {
+      "name": "spectral"
+    },
+    "model": {
+      "hidden_dim": 256,
+      "name": "residual_nn",
+      "num_res_block": 1,
+      "time_embed_dim": 128
+    },
+    "ot": {
+      "normalize_variance": false
+    },
+    "plot": {
+      "history": {
+        "dir": "${plot.output_dir}",
+        "enabled": false,
+        "log_to_wandb": true,
+        "name": "history"
+      },
+      "output_dir": "${hydra:runtime.output_dir}/plots",
+      "predictions": {
+        "dir": "${plot.output_dir}",
+        "enabled": false,
+        "log_to_wandb": true,
+        "name": "predictions",
+        "num_samples": 1000
+      }
+    },
+    "run": {
+      "device": "cuda",
+      "dtype": "float64",
+      "mode": "test",
+      "seed": 0,
+      "use_wandb": false,
+      "wandb": {
+        "entity": "shil6408-university-of-oxford",
+        "job_type": "test",
+        "notes": null,
+        "project": "topological-flow-matching",
+        "run_name": null,
+        "tags": [
+          "brain",
+          "topological",
+          "independent"
+        ]
+      }
+    },
+    "sde": {
+      "c": 2.0,
+      "name": "topological_heat_bm",
+      "sigma": 0.0
+    },
+    "sde_solver": {
+      "name": "euler_maruyama",
+      "time_steps": {
+        "name": "uniform",
+        "num_steps": 1000,
+        "t0": 0.0001
+      }
+    },
+    "test": {
+      "batch_size": null,
+      "enabled": true,
+      "epoch_size": null,
+      "ratio": 0.2
+    },
+    "time_sampler": {
+      "name": "discrete",
+      "num_steps": 1000
+    },
+    "train": {
+      "batch_size": 512,
+      "coupling": {
+        "name": "independent"
+      },
+      "early_stopping": {
+        "enabled": true,
+        "metric_name": "W1",
+        "min_delta": 0.01,
+        "mode": "min",
+        "patience": 10
+      },
+      "ema": {
+        "decay": 0.99
+      },
+      "epoch_size": 25600,
+      "num_epochs": 100,
+      "objective": {
+        "name": "mse"
+      },
+      "optimizer": {
+        "lr": 0.0001,
+        "name": "adamw"
+      },
+      "time_sampler": {
+        "name": "discrete",
+        "num_steps": 1000,
+        "t0": 0.0001
+      }
+    },
+    "validation": {
+      "batch_size": null,
+      "enabled": true,
+      "epoch_size": null,
+      "ratio": 0.1
+    }
+  },
+  "evaluation": {
+    "metrics": {
+      "W1": 6.3373463211917045,
+      "W2": 4.456633457264835
+    },
+    "seconds": 0.6741421210026601
+  },
+  "finished_at": "2026-07-23T15:36:45.454898+00:00",
+  "host": "lukepc",
+  "inference": {
+    "batch_size": 512,
+    "measurement": "end_to_end_sde_pushforward",
+    "peak_memory_bytes": 150356480,
+    "repeats": 5,
+    "seconds": {
+      "mean": 1.098774412999046,
+      "median": 1.098567612003535,
+      "p95": 1.1005518229940208
+    },
+    "solver": "euler_maruyama",
+    "solver_steps": 1000,
+    "warmup": 1
+  },
+  "method": "i-tfm",
+  "parameter_count": 546920,
+  "runtime": {
+    "cuda": "13.0",
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "python": "3.11.15",
+    "torch": "2.13.0+cu130"
+  },
+  "schema_version": 2,
+  "source_revision": "50fac00142595375a72b893b7fd6b40691debe21",
+  "started_at": "2026-07-23T15:36:05.522486+00:00",
+  "status": "complete",
+  "task": "brain",
+  "training": {
+    "batch_size": 512,
+    "completed_epochs": 34,
+    "configured_epochs": 100,
+    "epoch_size": 25600,
+    "final_metrics": {
+      "W1": 6.283338055707082,
+      "W2": 4.331574819782557,
+      "loss": 0.0815278140111382
+    },
+    "includes_validation": true,
+    "optimizer_updates": 1700,
+    "peak_memory_bytes": 163030528,
+    "seconds": 10.280254954035627,
+    "updates_per_epoch": 50,
+    "validation_seconds": 21.207436416952987,
+    "wall_seconds_including_validation": 31.487691370988614
+  }
+}
