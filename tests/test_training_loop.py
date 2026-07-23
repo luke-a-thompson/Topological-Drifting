@@ -20,9 +20,12 @@ from cyreal.sources import ArraySource
 from cyreal.transforms import BatchTransform
 
 from topological_drifting.data import BrainDataset
+from topological_drifting.data.datasets import IndependentArraySource
 from topological_drifting.train import (
     EuclideanGeometry,
     HodgeCochainGeometry,
+    SpectralHodgeCochainGeometry,
+    compute_drift_field,
     drifting_loss,
     drifting_sample_loss,
     load_model,
@@ -51,6 +54,11 @@ class ScalarWeight(eqx.Module):
 
     def __init__(self, value: float):
         self.weight = jnp.asarray(value, dtype=jnp.float32)
+
+
+class IdentityGenerator(eqx.Module):
+    def __call__(self, x: Array) -> Array:
+        return x
 
 
 def test_jit_loader_next_yields_stable_batches() -> None:
@@ -122,6 +130,65 @@ def test_drifting_loss_accepts_multiple_temperatures() -> None:
     assert float(loss) > 0.0
 
 
+def test_drifting_loss_uses_analytic_source_sampler() -> None:
+    target = jnp.full((4, 3), 0.25, dtype=jnp.float32)
+
+    def sampler(_key, n_samples, sample_shape, dtype):
+        return jnp.full((n_samples, *sample_shape), 0.25, dtype=dtype)
+
+    loss = eqx.filter_jit(
+        partial(
+            drifting_loss,
+            geometry=EuclideanGeometry(),
+            sampler=sampler,
+            temp=1.0,
+        )
+    )(
+        IdentityGenerator(),
+        {"x1": target},
+        jnp.ones((4,), dtype=bool),
+        jr.PRNGKey(0),
+    )
+    assert np.isclose(float(loss), 0.0, atol=1e-7)
+
+
+def test_drift_field_is_zero_for_identical_empirical_measures() -> None:
+    x, samples = jr.normal(jr.PRNGKey(0), (2, 16, 5))
+
+    for normalization in ("y", "xy"):
+        field = compute_drift_field(
+            x,
+            samples,
+            samples,
+            EuclideanGeometry(),
+            kernel_normalization=normalization,
+        )
+        assert np.allclose(field, 0.0, atol=1e-7)
+
+
+def test_drift_field_is_antisymmetric_under_measure_swap() -> None:
+    x, pos, neg = jr.normal(jr.PRNGKey(1), (3, 12, 4))
+
+    for normalization in ("y", "xy"):
+        forward = compute_drift_field(
+            x, pos, neg, EuclideanGeometry(), kernel_normalization=normalization
+        )
+        reverse = compute_drift_field(
+            x, neg, pos, EuclideanGeometry(), kernel_normalization=normalization
+        )
+        assert np.allclose(forward, -reverse, atol=1e-6)
+
+
+def test_raw_euclidean_drifting_loss_is_feature_mse() -> None:
+    gen = jr.normal(jr.PRNGKey(2), (8, 6))
+    pos = jr.normal(jr.PRNGKey(3), (8, 6))
+    geometry = EuclideanGeometry()
+    field = compute_drift_field(gen, pos, gen, geometry, temp=0.5)
+    loss = drifting_sample_loss(gen, pos, geometry, temp=0.5)
+
+    assert np.allclose(loss, jnp.mean(jnp.square(field), axis=1), atol=1e-6)
+
+
 def test_hodge_geometry_matches_euclidean_when_unweighted() -> None:
     adjacency = jnp.asarray(
         [
@@ -146,6 +213,64 @@ def test_hodge_geometry_matches_euclidean_when_unweighted() -> None:
         hodge.paired_sq_distance(x, y),
         euclidean.paired_sq_distance(x, y),
         atol=1e-6,
+    )
+
+
+def test_hodge_drift_preserves_zero_and_antisymmetric_invariants() -> None:
+    adjacency = jnp.asarray(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=jnp.float32,
+    )
+    geometry = HodgeCochainGeometry(
+        graph_laplacian(adjacency, "comb_unnorm"),
+        metric_alpha=0.1,
+        smooth_tau=0.5,
+    )
+    x, pos, neg = jr.normal(jr.PRNGKey(4), (3, 12, 4))
+
+    zero = compute_drift_field(x, pos, pos, geometry, kernel_normalization="xy")
+    forward = compute_drift_field(x, pos, neg, geometry, kernel_normalization="xy")
+    reverse = compute_drift_field(x, neg, pos, geometry, kernel_normalization="xy")
+
+    assert np.linalg.eigvalsh(geometry.cell_metric).min() > 0.0
+    assert np.linalg.svd(geometry.smoother, compute_uv=False).min() > 0.0
+    assert np.allclose(zero, 0.0, atol=1e-7)
+    assert np.allclose(forward, -reverse, atol=1e-6)
+
+
+def test_hodge_geometry_is_equivalent_in_spectral_coordinates() -> None:
+    adjacency = jnp.asarray(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=jnp.float32,
+    )
+    laplacian = graph_laplacian(adjacency, "comb_unnorm")
+    _eigenvalues, basis = jnp.linalg.eigh(laplacian)
+    standard = HodgeCochainGeometry(
+        laplacian, metric_alpha=0.1, smooth_tau=0.5
+    )
+    spectral = SpectralHodgeCochainGeometry(
+        _eigenvalues, metric_alpha=0.1, smooth_tau=0.5
+    )
+    x, y = jr.normal(jr.PRNGKey(5), (2, 7, 4))
+    x_spectral = x @ basis
+    y_spectral = y @ basis
+
+    assert np.allclose(
+        standard.distance(x, y), spectral.distance(x_spectral, y_spectral), atol=1e-5
+    )
+    spectral_displacement = spectral.displacement(x_spectral, y_spectral) @ basis.T
+    assert np.allclose(
+        standard.displacement(x, y), spectral_displacement, atol=1e-5
     )
 
 
@@ -184,6 +309,33 @@ def test_split_partitions_full_dataset() -> None:
     full = len(BrainDataset())
     parts = sum(len(BrainDataset(split=s)) for s in ("train", "val", "test"))
     assert parts == full
+
+
+def test_brain_split_matches_upstream_two_stage_protocol() -> None:
+    assert len(BrainDataset(split="train")) == 857
+    assert len(BrainDataset(split="val")) == 95
+    assert len(BrainDataset(split="test")) == 238
+
+
+def test_split_is_random_and_reproducible() -> None:
+    full = np.asarray(BrainDataset().as_array_dict()["x0"])
+    train0 = np.asarray(BrainDataset(split="train", split_seed=0).as_array_dict()["x0"])
+    train0_again = np.asarray(
+        BrainDataset(split="train", split_seed=0).as_array_dict()["x0"]
+    )
+    train1 = np.asarray(BrainDataset(split="train", split_seed=1).as_array_dict()["x0"])
+
+    assert np.array_equal(train0, train0_again)
+    assert not np.array_equal(train0, full[: len(train0)])
+    assert not np.array_equal(train0, train1)
+
+
+def test_independent_array_source_uses_distinct_field_permutations() -> None:
+    values = jnp.arange(128)
+    source = IndependentArraySource({"x0": values, "x1": values})
+    state = source.init_state(jr.PRNGKey(0))
+
+    assert not np.array_equal(state[0].indices, state[1].indices)
 
 
 def test_train_val_test_with_eqx_checkpoint(tmp_path) -> None:
@@ -249,6 +401,38 @@ def test_train_returns_best_val_model_without_checkpoint() -> None:
     assert np.isclose(float(final_model.weight), 0.9)
     assert np.isclose(history["test"][0], history["val"][0])
     assert np.isclose(history["test_final"][0], history["val"][-1])
+
+
+def test_train_can_select_checkpoint_with_endpoint_metric() -> None:
+    target = jnp.zeros((1, 1), dtype=jnp.float32)
+    loader = DataLoader(
+        [
+            ArraySource({"x1": target}, ordering="sequential"),
+            BatchTransform(batch_size=1, drop_last=True),
+        ]
+    )
+
+    def loss_fn(model, _batch, _mask, _key):
+        return jnp.square(model.weight)
+
+    def selection_fn(model, _key):
+        return abs(float(model.weight) - 1.0)
+
+    best_model, final_model, _opt_state, history = train(
+        ScalarWeight(0.1),
+        loader,
+        loss_fn,
+        optimizer=optax.sgd(2.0),
+        key=jr.PRNGKey(0),
+        epochs=2,
+        val_loader=loader,
+        test_loader=loader,
+        selection_fn=selection_fn,
+    )
+
+    assert history["best_epoch"] == [1]
+    assert np.isclose(float(best_model.weight), 0.9)
+    assert np.isclose(float(final_model.weight), 0.9)
 
 
 def test_train_reloads_best_val_checkpoint(tmp_path) -> None:

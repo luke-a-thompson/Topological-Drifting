@@ -33,7 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--split", choices=("train", "val", "test"), default="test")
-    parser.add_argument("--spectral", action="store_true")
+    parser.add_argument(
+        "--spectral", action=argparse.BooleanOptionalAction, default=None
+    )
     parser.add_argument("--width-size", type=int)
     parser.add_argument("--depth", type=int)
     parser.add_argument("--model-kind", choices=("residual_nn", "residual_map", "gcn"))
@@ -58,6 +60,7 @@ def _make_input(
     dataset: Any,
     *,
     source: str | None,
+    sampler: Any | None,
     target: str,
     batch_size: int,
     key: jax.Array,
@@ -67,6 +70,11 @@ def _make_input(
         return _as_batch(source_array, batch_size), source
 
     sample_shape = dataset.sample_shape[target]
+    if sampler is not None:
+        return (
+            sampler(key, batch_size, sample_shape, jnp.float32),
+            "pre-sampled analytic source",
+        )
     return (
         jr.normal(key, (batch_size, *sample_shape), dtype=jnp.float32),
         "pre-sampled Gaussian noise",
@@ -90,14 +98,12 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.warmup < 0:
         raise ValueError("--warmup must be non-negative")
-    if args.spectral and args.experiment != "brain":
-        raise ValueError("--spectral is only wired for the brain experiment.")
-
     model_key, input_key = jr.split(jr.PRNGKey(args.seed))
     dataset, model, loss_kwargs = resolve_experiment(
         args.experiment,
         key=model_key,
         split=args.split,
+        split_seed=args.seed,
         data_root=args.data_root,
         spectral=args.spectral,
         width_size=args.width_size,
@@ -111,10 +117,12 @@ def main(argv: list[str] | None = None) -> None:
     source = loss_kwargs.get("source")
     if source is not None:
         source = str(source)
+    sampler = loss_kwargs.get("sampler")
     batch_size = min(args.batch_size, len(dataset))
     inputs, input_source = _make_input(
         dataset,
         source=source,
+        sampler=sampler,
         target=target,
         batch_size=batch_size,
         key=input_key,
@@ -151,7 +159,9 @@ def main(argv: list[str] | None = None) -> None:
     throughput = batch_size / mean_s if mean_s > 0.0 else float("inf")
 
     print(f"Experiment: {args.experiment}")
-    print(f"Frame: {'spectral' if args.spectral else 'standard'}")
+    print(
+        f"Frame: {'spectral' if dataset.spectral_basis is not None else 'standard'}"
+    )
     print(f"Split: {args.split}")
     print(f"Input source: {input_source}")
     print(f"Input shape: {tuple(inputs.shape)}")

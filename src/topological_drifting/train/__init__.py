@@ -4,13 +4,14 @@ from topological_drifting.train.factory import make_residual_nn
 from topological_drifting.train.drift_geometries import (
     EuclideanGeometry,
     HodgeCochainGeometry,
+    SpectralHodgeCochainGeometry,
+    make_diagonal_gaussian_sampler,
     make_heat_gaussian_sampler,
 )
 from topological_drifting.train.evaluation import (
     endpoint_wasserstein,
     evaluate_endpoint_wasserstein,
     evaluate_single_cell_phate_wasserstein,
-    normalize_probability,
     sinkhorn_wasserstein,
 )
 from topological_drifting.train.experiments import (
@@ -42,6 +43,8 @@ __all__ = [
     "make_residual_nn",
     "EuclideanGeometry",
     "HodgeCochainGeometry",
+    "SpectralHodgeCochainGeometry",
+    "make_diagonal_gaussian_sampler",
     "make_heat_gaussian_sampler",
     "ExperimentName",
     "TaskKind",
@@ -62,7 +65,6 @@ __all__ = [
     "drifting_sample_loss",
     "generate",
     "sinkhorn_wasserstein",
-    "normalize_probability",
     "endpoint_wasserstein",
     "evaluate_endpoint_wasserstein",
     "evaluate_single_cell_phate_wasserstein",

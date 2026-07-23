@@ -105,22 +105,6 @@ def sinkhorn_wasserstein(
     return {"w1": compute(1), "sqrt_w2": float(np.sqrt(max(w2, 0.0)))}
 
 
-def normalize_probability(values: Any, *, eps: float = 1e-12) -> np.ndarray:
-    """Clip a vector to non-negative probability mass for weighted metrics.
-
-    Falls back to a uniform distribution when no positive mass remains.
-    """
-
-    array = np.asarray(values, dtype=np.float64).reshape(-1)
-    if array.size == 0:
-        raise ValueError("probability values must be non-empty")
-    mass = np.maximum(array, 0.0)
-    total = float(mass.sum())
-    if total <= eps:
-        return np.full_like(mass, 1.0 / mass.size)
-    return mass / total
-
-
 def endpoint_wasserstein(
     model: Any,
     batch: dict[str, Array],
@@ -166,37 +150,97 @@ def evaluate_endpoint_wasserstein(
     output_transform: Callable[[Any], Any] | None = None,
     n_samples: int = 512,
     repeats: int = 16,
+    resample_target: bool = False,
     blur: float = 0.05,
     backend: str = "auto",
 ) -> dict[str, float | int]:
     """Evaluate generated endpoints against target samples with W1/sqrt-W2.
 
-    Each of ``repeats`` draws shuffles the dataset and scores one fixed-size
-    batch of ``n_samples`` (capped at the dataset size), matching the TFM/TSB
-    protocol of equal-size estimates; the mean and std over draws are reported.
-    Matching tasks pass ``source="x0"``; generation tasks pass ``source=None``
-    to draw standard Gaussian noise, or supply a ``sampler`` (e.g.
-    :func:`~topological_drifting.train.drift_geometries.make_heat_gaussian_sampler`).
+    Empirical matching tasks are evaluated exactly once on the full dataset.
+    Generation tasks draw ``n_samples`` fresh source points per repeat and compare
+    their predictions with the full empirical target. Set ``resample_target`` for
+    analytic-to-analytic tasks such as ocean, where each repeat also draws
+    ``n_samples`` fresh target points.
     """
 
-    n_samples = min(n_samples, len(dataset))
-    loader = make_loader(dataset, n_samples, ordering="shuffle", drop_last=True)
-    next_batch = jax.jit(loader.next)
+    if n_samples <= 0:
+        raise ValueError("n_samples must be positive")
+    if repeats <= 0:
+        raise ValueError("repeats must be positive")
+
+    if source is not None:
+        batch = dataset.as_array_dict()
+        mask = np.ones(len(dataset), dtype=bool)
+        metric = endpoint_wasserstein(
+            model,
+            batch,
+            mask,
+            key,
+            source=source,
+            target=target,
+            output_transform=output_transform,
+            blur=blur,
+            backend=backend,
+        )
+        return {
+            "w1_mean": metric["w1"],
+            "w1_std": 0.0,
+            "sqrt_w2_mean": metric["sqrt_w2"],
+            "sqrt_w2_std": 0.0,
+            "repeats": 1,
+            "n_samples": len(dataset),
+            "target_samples": len(dataset),
+        }
+
+    target_array = dataset.as_array_dict()[target]
+    sample_shape = tuple(target_array.shape[1:])
+    source_dtype = target_array.dtype
+    fixed_target = None
+    if not resample_target:
+        fixed_target = np.asarray(target_array)
+        if output_transform is not None:
+            fixed_target = output_transform(fixed_target)
+
+    target_loader = None
+    next_target_batch = None
+    if resample_target:
+        if n_samples > len(dataset):
+            raise ValueError("resampled targets require n_samples <= len(dataset)")
+        target_loader = make_loader(
+            dataset, n_samples, ordering="shuffle", drop_last=True
+        )
+        next_target_batch = jax.jit(target_loader.next)
 
     metrics = []
     for _ in range(repeats):
-        key, sample_key, gen_key = jr.split(key, 3)
-        batch, _state, mask = next_batch(loader.init_state(sample_key))
+        key, source_key, target_key = jr.split(key, 3)
+        if sampler is None:
+            model_input = jr.normal(
+                source_key, (n_samples, *sample_shape), dtype=source_dtype
+            )
+        else:
+            model_input = sampler(
+                source_key, n_samples, sample_shape, source_dtype
+            )
+        pred = jax.vmap(model)(model_input)
+
+        if fixed_target is None:
+            assert target_loader is not None and next_target_batch is not None
+            batch, _state, mask = next_target_batch(
+                target_loader.init_state(target_key)
+            )
+            current_target = np.asarray(batch[target])[np.asarray(mask)]
+            if output_transform is not None:
+                current_target = output_transform(current_target)
+        else:
+            current_target = fixed_target
+        if output_transform is not None:
+            pred = output_transform(pred)
+
         metrics.append(
-            endpoint_wasserstein(
-                model,
-                batch,
-                mask,
-                gen_key,
-                source=source,
-                target=target,
-                sampler=sampler,
-                output_transform=output_transform,
+            sinkhorn_wasserstein(
+                pred,
+                current_target,
                 blur=blur,
                 backend=backend,
             )
@@ -211,6 +255,9 @@ def evaluate_endpoint_wasserstein(
         "sqrt_w2_std": sqrt_w2_std,
         "repeats": repeats,
         "n_samples": n_samples,
+        "target_samples": (
+            n_samples if resample_target else int(target_array.shape[0])
+        ),
     }
 
 
@@ -218,22 +265,42 @@ def evaluate_single_cell_phate_wasserstein(
     model: Any,
     dataset: Any,
     *,
+    key: Array | None = None,
     source: str = "x0",
     target: str = "x1",
+    output_transform: Callable[[Any], Any] | None = None,
     blur: float = 0.05,
     backend: str = "auto",
 ) -> dict[str, float]:
-    """Evaluate a single-cell mass vector as weighted PHATE point clouds."""
+    """Reproduce TFM's day-wise single-cell PHATE endpoint metric.
+
+    The generated mass ranking induces predicted day labels. For each day, the
+    corresponding PHATE cloud is compared with the true day cloud.
+    """
 
     phate = np.asarray(dataset.phate, dtype=np.float32)
-    pred, target_mass = generate(
-        model, dataset.as_array_dict(), jr.PRNGKey(0), target=target, source=source
+    true_times = np.asarray(dataset.true_times).reshape(-1)
+    pred, _target_mass = generate(
+        model,
+        dataset.as_array_dict(),
+        jr.PRNGKey(0) if key is None else key,
+        target=target,
+        source=source,
     )
-    return sinkhorn_wasserstein(
-        phate,
-        phate,
-        pred_weights=normalize_probability(np.asarray(pred)),
-        target_weights=normalize_probability(np.asarray(target_mass)),
-        blur=blur,
-        backend=backend,
-    )
+    transform = dataset.inverse_transform if output_transform is None else output_transform
+    pred = np.asarray(transform(pred)).squeeze(0)
+    if pred.shape != true_times.shape or phate.shape[0] != true_times.size:
+        raise ValueError("single-cell predictions, labels, and PHATE rows must align")
+    predicted_times = true_times[np.argsort(pred)]
+
+    result: dict[str, float] = {}
+    for day in range(5):
+        metric = sinkhorn_wasserstein(
+            phate[predicted_times == day],
+            phate[true_times == day],
+            blur=blur,
+            backend=backend,
+        )
+        result[f"W1_{day}"] = metric["w1"]
+        result[f"W2_{day}"] = metric["sqrt_w2"]
+    return result

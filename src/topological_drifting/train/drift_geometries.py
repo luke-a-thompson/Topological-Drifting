@@ -63,6 +63,7 @@ class HodgeCochainGeometry(eqx.Module):
         mass: Array | None = None,
         metric_alpha: float = 0.1,
         smooth_tau: float = 0.5,
+        coordinate_basis: Array | None = None,
     ):
         laplacian = jnp.asarray(laplacian, dtype=jnp.float32)
         self.cells = int(laplacian.shape[0])
@@ -72,8 +73,18 @@ class HodgeCochainGeometry(eqx.Module):
             mass = jnp.ones((self.cells,), dtype=laplacian.dtype)
         else:
             mass = jnp.asarray(mass, dtype=laplacian.dtype)
-        self.cell_metric = hodge_sobolev_metric(laplacian, mass, metric_alpha)
-        self.smoother = hodge_heat_kernel(laplacian, mass, smooth_tau)
+        cell_metric = hodge_sobolev_metric(laplacian, mass, metric_alpha)
+        smoother = hodge_heat_kernel(laplacian, mass, smooth_tau)
+        if coordinate_basis is not None:
+            coordinate_basis = jnp.asarray(coordinate_basis, dtype=laplacian.dtype)
+            if coordinate_basis.shape != (self.cells, self.cells):
+                raise ValueError(
+                    "coordinate_basis must be a square matrix matching laplacian."
+                )
+            cell_metric = coordinate_basis.T @ cell_metric @ coordinate_basis
+            smoother = coordinate_basis.T @ smoother @ coordinate_basis
+        self.cell_metric = cell_metric
+        self.smoother = smoother
 
     def _cell_axis(self, x: Array) -> int:
         if x.shape[-1] == self.cells:
@@ -112,6 +123,59 @@ class HodgeCochainGeometry(eqx.Module):
 
     def paired_sq_distance(self, x: Array, y: Array) -> Array:
         return self._sq_norm(y - x, leading_ndim=1)
+
+
+class SpectralHodgeCochainGeometry(eqx.Module):
+    """Hodge/Sobolev geometry in an orthonormal Laplacian eigenbasis.
+
+    This is the low-rank form needed by the single-cell and ocean experiments:
+    it stores only the retained eigenvalues instead of reconstructing a dense
+    ambient Laplacian.
+    """
+
+    metric: Array
+    smoother: Array
+    cells: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        eigenvalues: Array,
+        *,
+        metric_alpha: float = 0.1,
+        smooth_tau: float = 0.5,
+    ) -> None:
+        eigenvalues = jnp.asarray(eigenvalues, dtype=jnp.float32)
+        if eigenvalues.ndim != 1 or eigenvalues.size == 0:
+            raise ValueError("eigenvalues must be a non-empty vector.")
+        eigenvalues = jnp.maximum(eigenvalues, 0.0)
+        self.cells = int(eigenvalues.size)
+        self.metric = 1.0 + metric_alpha * eigenvalues
+        self.smoother = jnp.exp(-smooth_tau * eigenvalues)
+
+    def _check_shape(self, x: Array) -> None:
+        if x.shape[-1] != self.cells:
+            raise ValueError(
+                f"expected a final spectral axis of length {self.cells}, got {x.shape}"
+            )
+
+    def displacement(self, x: Array, y: Array) -> Array:
+        self._check_shape(x)
+        self._check_shape(y)
+        return (y[None, ...] - x[:, None, ...]) * self.smoother
+
+    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
+        disp = y[None, ...] - x[:, None, ...]
+        self._check_shape(disp)
+        sq_dist = jnp.sum(jnp.square(disp) * self.metric, axis=-1)
+        return jnp.sqrt(jnp.maximum(sq_dist, eps))
+
+    def update(self, x: Array, v: Array, step_size: float) -> Array:
+        return x + step_size * v
+
+    def paired_sq_distance(self, x: Array, y: Array) -> Array:
+        disp = y - x
+        self._check_shape(disp)
+        return jnp.sum(jnp.square(disp) * self.metric, axis=-1)
 
 
 def hodge_heat_kernel(laplacian: Array, mass: Array, tau: float) -> Array:
@@ -187,6 +251,33 @@ def make_heat_gaussian_sampler(
                 f"does not match target shape {sample_shape}"
             )
         return samples.astype(dtype)
+
+    return sampler
+
+
+def make_diagonal_gaussian_sampler(mean: Array, std: Array) -> SourceSampler:
+    """Return a coordinatewise Gaussian sampler in the active frame."""
+
+    mean = jnp.asarray(mean)
+    std = jnp.asarray(std)
+    if mean.shape != std.shape or mean.ndim == 0:
+        raise ValueError("mean and std must be same-shaped feature arrays.")
+    if bool(jnp.any(std < 0.0)):
+        raise ValueError("std must be non-negative.")
+
+    def sampler(
+        key: Array,
+        n_samples: int,
+        sample_shape: tuple[int, ...],
+        dtype: jnp.dtype,
+    ) -> Array:
+        if sample_shape != mean.shape:
+            raise ValueError(
+                f"Gaussian sample shape {mean.shape} does not match target shape "
+                f"{sample_shape}"
+            )
+        noise = jr.normal(key, (n_samples, *sample_shape), dtype=dtype)
+        return mean.astype(dtype) + std.astype(dtype) * noise
 
     return sampler
 

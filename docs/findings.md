@@ -53,76 +53,70 @@ recomputed.
   brain `sym`/`rw` and the normalized traffic Hodge cannot be regenerated, so
   deleting them would be irreversible data loss.
 
-## 3. Data-layer cleanup
+## 3. Released TFM benchmark protocol
 
-- Renamed `data/topological_flow_matching.py` → **`data/datasets.py`**; base
-  class `_TopologicalFlowMatchingDataset` → **`_BaseDataset`**.
-- Removed five boilerplate `__init__`s via a `NAME` class attribute (dropped the
-  `@dataclass`).
-- **Cyreal conformance:** the five are *custom domain datasets* (cyreal ships
-  only MNIST/CIFAR/sunspots, not these), but they now follow cyreal conventions
-  properly: declared `cyreal.datasets.DatasetProtocol`, reuse
-  `cyreal.datasets.utils.to_host_jax_array` (was a byte-identical local copy).
-- **Removed `make_loader`** and its default `BatchTransform` — batching is
-  composed elsewhere; datasets expose only `make_source()` / `as_array_dict()`.
+The released `KacperWyrwal/topological-flow-matching` implementation is the
+source of truth for executable comparison details. Its ITFM experiments all use
+spectral coordinates and invert predictions to the ambient frame before generic
+Wasserstein evaluation.
 
-### Repo cruft noted
+| Dataset | TFM task | Source distribution | Active dimension | Split |
+|---|---|---|---:|---|
+| brain | empirical → empirical | observed `x0` | 360 | 72/8/20% |
+| earthquakes | analytic → empirical | fitted diagonal Gaussian | 576 | all 28 reused |
+| traffic | analytic → empirical | fitted diagonal Gaussian | 340 | 72/8/20% |
+| single-cell | empirical → empirical | observed `mu0` | 256 retained modes | one pair reused |
+| ocean | analytic → analytic | initial EdgeGP | 500 shipped modes | fresh analytic samples |
 
-- `dist/` — stale wheel/sdist (v0.1.0, pre-refactor, git-ignored): cut.
-- old `src/experiment/`, `src/models/` — already deleted on disk, only the git
-  index deletion needs committing.
-- `README.md` is empty.
+For earthquakes and traffic, the source is **not** the heat-Gaussian prior
+previously described here. In the active spectral frame, TFM sets its
+coordinatewise mean and standard deviation to those of the final training
+target. PyTorch's sample standard deviation is used (`correction=1`).
 
-## 4. How TFM does "generation from a prior" (ICLR 2026 paper)
+Ocean uses two zero-mean EdgeGP distributions. For each Hodge component and
+eigenvalue `lambda`, the coefficient variance is
+`sigma * exp(-kappa^2 * lambda / 2)`. The shipped artifact contains 94 gradient,
+406 curl, and zero harmonic modes, so the released experiment is 500-dimensional
+even though `num_eigenvectors: 50` remains unused in its YAML.
 
-Question answered: **yes, for generation tasks they sample `x0` from a prior and
-integrate forward to data** (`Ẋ_t = u_t(X_t)`, `X_0 ∼ μ0`, trained so
-`P_1 = μ1` = data). `x0` is sampled, not learned.
+Generic endpoint reporting is GeomLoss Sinkhorn `W1` and square-rooted `W2`
+with blur 0.05 after inverse frame transformation. Single-cell instead ranks
+the predicted ambient mass, uses that ranking to assign day labels, and reports
+day-wise PHATE-cloud metrics; checkpoint selection uses `W2_4`. Other released
+experiments select on validation `W1`.
 
-The prior `μ0` is a Gaussian over signals on the complex:
-- standard `N(0, I)`, or
-- topology-aware **heat Gaussian process** `N(0, exp(−κL_k))` — covariance is the
-  matrix exponential of the (scaled, negated) Hodge Laplacian,
-  `exp(−κL_k) = Σ_i exp(−κλ_i) φ_i φ_iᵀ`. Low-frequency (small-λ) modes get high
-  variance, high-frequency damped; `κ=0` recovers the standard Gaussian.
+## 4. Current implementation
 
-A *separate* use of the Laplacian is the reference-process drift
-`b_t(X_t) = H_t(L_k)X_t + α_t` (polynomial in `L`, naturally heat-equation), which
-biases conditional paths to denoise high-frequency components. So topology enters
-both via `μ0` and via the reference drift.
+- All five registered experiments now resolve in their paper spectral frame by
+  default. `--no-spectral` is retained for dense ambient ablations; single-cell
+  and ocean require their shipped low-rank basis.
+- `SpectralHodgeCochainGeometry` applies the Sobolev metric and heat smoother
+  diagonally from eigenvalues, avoiding impossible 18k/19k dense Laplacians.
+- Earthquake/traffic use training-fitted diagonal Gaussian samplers. Ocean uses
+  independent analytic initial/terminal EdgeGP samplers. Empirical matching
+  fields are independently resampled during training.
+- Dataset split rules, the normalized traffic Hodge operator, inverse-frame
+  endpoint evaluation, and the single-cell `W2_4` metric match the release.
+- The drifting loss, checkpointed model, final model, validation loss, endpoint
+  selection metric, test loss, `W1`, and square-rooted `W2` are reported
+  separately so optimization loss is not mistaken for endpoint quality.
 
-### TFM task split (their Table 3) — corrects an earlier assumption
+## 5. Comparison boundary
 
-| Dataset | Task | k (signal order) |
-|---|---|---|
-| Earthquake | Generation (prior → data) | 0 (node) |
-| Traffic | Generation | 1 (edge) |
-| fMRI / brain | Matching (data → data) | 0 |
-| Cell | Matching | 0 |
-| Ocean | Matching | 1 |
+This is a task- and evaluation-aligned comparison, not an implementation of the
+TFM model. TFM learns a time-dependent continuous flow and integrates an SDE/ODE;
+this project retains the original one-step drifting generator and kernel drift
+estimator. The released TFM defaults also use 100 epochs, batch size 512, 25,600
+training draws per epoch, AdamW at `1e-4`, and EMA 0.99. Those model/training
+choices are intentionally not copied into the drifting defaults because they
+change the method or previously failed to improve it. They must be listed when
+reporting cross-model numbers.
 
-Only **earthquake + traffic** generate `x0` from a prior. **fMRI, cell, ocean
-are matching** — `x0` is a real source data distribution. This reconciles our
-loaders: generation datasets expose only `x1` (because `x0` is synthesized from
-`L`); matching datasets (brain, single-cell) expose `x0`+`x1`. Ocean is the
-oddity — matching, but our loader exposes a single `x`; worth revisiting.
-
-## 5. Relevance to our method
-
-- **Task-comparable by construction:** same five datasets, same operators, same
-  transport objective (distribution transport on topological domains). Built for
-  head-to-head benchmarking against TFM.
-- **Method differs / is broader:** our `compute_drift_field` is a kernel/
-  Schrödinger-bridge-style drift; our geometry is **group-valued** (Euclidean
-  *and* SO(3)), generalizing beyond TFM's Euclidean signals.
-- **The prior is nearly free for us:** `hodge_heat_kernel` already computes
-  `exp(−τΔ)` via eigendecomposition — that *is* the heat-Gaussian covariance. To
-  match TFM's generation setup, sample `z ∼ N(0,I)` and apply the sqrt-covariance
-  `exp(−κL/2)` (same eigendecomp). So for earthquake/traffic, exposing only `x1`
-  is correct — `x0` is synthesized from `L`.
-
-### Open items
-
-- Wire the model (`MLP`) to the drift field; no training loop exists yet.
-- Add a heat-Gaussian `x0` sampler for the generation datasets.
-- Revisit ocean: it is a matching task but only exposes a single sample field.
+One released-code defect is not reproduced: the shipped normalized traffic
+operator is non-symmetric (`max |L-L^T| = 0.292`), but the reference calls a
+Hermitian eigensolver directly, which silently uses one triangle and returns
+spurious negative eigenvalues. This implementation explicitly diagonalizes its
+symmetric part, as it does for every dense operator. Exact reproduction of the
+released traffic frame would require opting into that invalid decomposition;
+the resulting numbers should not be presented as satisfying the paper's
+self-adjoint Hodge-Laplacian assumptions.

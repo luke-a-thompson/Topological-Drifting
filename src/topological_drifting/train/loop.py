@@ -5,7 +5,7 @@ composed with a ``BatchTransform`` into a ``DataLoader``, then iterated with the
 ``jit(loader.next)`` convention (see ``cyreal.loader.DataLoader.next``). The loops
 are loss-agnostic; pass any ``loss_fn(model, batch, mask, key) -> scalar``.
 
-``train`` records per-epoch validation loss and serialises the lowest-val model
+``train`` records per-epoch validation loss and serialises the selected model
 to an Equinox artefact; ``load_model`` + ``evaluate`` run the final test on it.
 """
 
@@ -30,6 +30,7 @@ from topological_drifting.data.datasets import Ordering, _BaseDataset
 
 Batch = dict[str, Array]
 LossFn = Callable[[eqx.Module, Batch, Array, Array], Array]
+SelectionFn = Callable[[eqx.Module, Array], float]
 
 
 def make_loader(
@@ -39,12 +40,18 @@ def make_loader(
     ordering: Ordering = "shuffle",
     drop_last: bool = True,
     pad_last_batch: bool = False,
+    independent_fields: bool = False,
 ) -> DataLoader:
     """Compose a dataset source with a batch transform into a Cyreal loader."""
 
+    source = (
+        dataset.make_source(ordering=ordering, independent_fields=True)
+        if independent_fields
+        else dataset.make_source(ordering=ordering)
+    )
     return DataLoader(
         [
-            dataset.make_source(ordering=ordering),
+            source,
             BatchTransform(
                 batch_size=batch_size,
                 drop_last=drop_last,
@@ -150,17 +157,19 @@ def train(
     test_loader: DataLoader,
     epochs: int = 1,
     checkpoint_path: str | Path | None = None,
+    selection_fn: SelectionFn | None = None,
     progress: bool = False,
 ) -> tuple[eqx.Module, eqx.Module, Any, dict[str, list[float]]]:
     """Train over ``epochs`` using the canonical Cyreal loop.
 
     Each epoch runs a train epoch then a validation epoch (both via
-    :func:`_run_epoch`); when a ``checkpoint_path`` is given the lowest-val model
-    is serialised there. After training, the lowest-val model and final-epoch
-    model are scored once on ``test_loader``.
+    :func:`_run_epoch`). By default checkpoints minimize validation loss; pass
+    ``selection_fn`` to minimize an endpoint metric instead. After training,
+    the selected model and final-epoch model are scored once on ``test_loader``.
 
     Returns the best-val model, final-epoch model, final optimizer state, and a
-    history dict with per-step ``"train"`` losses plus validation/test losses.
+    history dict with per-step and epoch-mean train losses plus validation/test
+    losses and checkpoint-selection scores.
     """
 
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
@@ -178,19 +187,21 @@ def train(
 
     history: dict[str, list[float]] = {
         "train": [],
+        "train_epoch": [],
         "val": [],
+        "selection": [],
         "test": [],
         "test_final": [],
         "best_epoch": [],
     }
-    best_val = math.inf
+    best_score = math.inf
     best_epoch = -1
     best_model = model
     epoch_steps = range(epochs)
     if progress:
         epoch_steps = tqdm(epoch_steps, desc="epochs", position=0)
     for epoch in epoch_steps:
-        key, epoch_key, val_key = jr.split(key, 3)
+        key, epoch_key, val_key, selection_key = jr.split(key, 4)
         (model, opt_state), losses = _run_epoch(
             loader,
             (model, opt_state),
@@ -201,13 +212,23 @@ def train(
             progress_leave=False,
         )
         history["train"].extend(losses)
+        train_epoch_loss = float(sum(losses) / max(len(losses), 1))
+        history["train_epoch"].append(train_epoch_loss)
 
         val_loss = evaluate(model, val_loader, loss_fn, key=val_key)
         history["val"].append(val_loss)
+        selection_score = (
+            val_loss
+            if selection_fn is None
+            else selection_fn(model, selection_key)
+        )
+        history["selection"].append(selection_score)
         if progress:
-            epoch_steps.set_postfix(train=losses[-1], val=val_loss)
-        if val_loss < best_val:
-            best_val = val_loss
+            epoch_steps.set_postfix(
+                train=train_epoch_loss, val=val_loss, select=selection_score
+            )
+        if selection_score < best_score:
+            best_score = selection_score
             best_epoch = epoch
             best_model = model
             if checkpoint_path is not None:

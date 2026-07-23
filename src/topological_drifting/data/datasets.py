@@ -7,12 +7,15 @@ variants are recomputed; otherwise the shipped operator is served directly.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Any, Callable, ClassVar, Literal
 import csv
 import pickle
 
 import jax
+import jax.numpy as jnp
+import jax.random as jr
 
 jax.config.update("jax_enable_x64", True)
 
@@ -23,7 +26,7 @@ import torch
 
 from cyreal.datasets.dataset_protocol import DatasetProtocol
 from cyreal.datasets.utils import to_host_jax_array as _to_host_jax_array
-from cyreal.sources import ArraySource
+from cyreal.sources import ArraySource, Source
 from topological_drifting.topology.laplacians import (
     adjacency_from_comb_unnorm,
     graph_laplacian,
@@ -31,7 +34,7 @@ from topological_drifting.topology.laplacians import (
 )
 
 
-DatasetName = Literal["brain", "earthquakes", "single_cell", "traffic", "ocean_pacific"]
+DatasetName = Literal["brain", "earthquakes", "single_cell", "traffic", "ocean"]
 Ordering = Literal["sequential", "shuffle"]
 Split = Literal["train", "val", "test"]
 
@@ -71,18 +74,97 @@ def _as_numpy(array: np.ndarray | torch.Tensor) -> np.ndarray:
     return np.asarray(array)
 
 
-def _split_bounds(
-    n: int, split: Split, train_fraction: float, val_fraction: float
-) -> tuple[int, int]:
-    """Return the contiguous ``[start, stop)`` sample range for a split."""
+def _split_indices(
+    n: int,
+    split: Split,
+    train_fraction: float,
+    val_fraction: float,
+    seed: int,
+) -> np.ndarray:
+    """Return a reproducible random partition of sample indices."""
 
-    n_train = int(round(n * train_fraction))
-    n_val = int(round(n * val_fraction))
+    if train_fraction <= 0 or val_fraction <= 0 or train_fraction + val_fraction >= 1:
+        raise ValueError("Split fractions must be positive and sum to less than one.")
+    retained_fraction = train_fraction + val_fraction
+    n_test = n - int(round(n * retained_fraction))
+    n_retained = n - n_test
+    n_val = int(n_retained * val_fraction / retained_fraction)
+    n_train = n_retained - n_val
+    indices = np.random.default_rng(seed).permutation(n)
     if split == "train":
-        return 0, n_train
+        return indices[:n_train]
     if split == "val":
-        return n_train, n_train + n_val
-    return n_train + n_val, n
+        return indices[n_train : n_train + n_val]
+    return indices[n_train + n_val :]
+
+
+@dataclass
+class IndependentArraySource(Source[tuple[Any, ...]]):
+    """Sample equally sized fields with independent epoch permutations."""
+
+    data: dict[str, jax.Array]
+    ordering: Ordering = "shuffle"
+
+    def __post_init__(self) -> None:
+        if not self.data:
+            raise ValueError("Data dictionary must be non-empty.")
+        self._sources = tuple(
+            ArraySource({name: array}, ordering=self.ordering)
+            for name, array in self.data.items()
+        )
+        lengths = {source.steps_per_epoch for source in self._sources}
+        if len(lengths) != 1:
+            raise ValueError("All fields must share a leading dimension.")
+        self.steps_per_epoch = next(iter(lengths))
+
+    def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
+        return {
+            name: source.element_spec()[name]
+            for name, source in zip(self.data, self._sources)
+        }
+
+    def init_state(self, key: jax.Array) -> tuple[Any, ...]:
+        keys = jax.random.split(key, len(self._sources))
+        return tuple(source.init_state(key) for source, key in zip(self._sources, keys))
+
+    def next(
+        self, state: tuple[Any, ...]
+    ) -> tuple[dict[str, jax.Array], jax.Array, tuple[Any, ...]]:
+        sample: dict[str, jax.Array] = {}
+        next_states = []
+        valid = jnp.array(True)
+        for source, source_state in zip(self._sources, state):
+            field, field_valid, next_state = source.next(source_state)
+            sample.update(field)
+            valid = valid & field_valid
+            next_states.append(next_state)
+        return sample, valid, tuple(next_states)
+
+
+@dataclass
+class SamplerSource(Source[jax.Array]):
+    """IID source backed by a JAX sampler rather than a finite sample table."""
+
+    sampler: Callable[[jax.Array, int, tuple[int, ...], jnp.dtype], jax.Array]
+    steps_per_epoch: int
+    sample_shape: tuple[int, ...]
+    dtype: jnp.dtype = jnp.float32
+    field: str = "x1"
+
+    def element_spec(self) -> dict[str, jax.ShapeDtypeStruct]:
+        return {
+            self.field: jax.ShapeDtypeStruct(shape=self.sample_shape, dtype=self.dtype)
+        }
+
+    def init_state(self, key: jax.Array) -> jax.Array:
+        return key
+
+    def next(
+        self, state: jax.Array
+    ) -> tuple[dict[str, jax.Array], jax.Array, jax.Array]:
+        next_key, sample_key = jax.random.split(state)
+        sample = self.sampler(sample_key, 1, self.sample_shape, self.dtype)[0]
+        return {self.field: sample}, jnp.array(True), next_key
 
 
 def load_brain_data(
@@ -248,19 +330,6 @@ def load_ocean_eigenpairs(
     }
 
 
-def load_ocean_pacific_data(data_root: str | Path | None = None) -> np.ndarray:
-    """Load Pacific current snapshots as samples.
-
-    The upstream pickle stores the signal matrix as ``(features, samples)``.
-    Cyreal expects a leading sample axis, so this returns ``(samples, features)``.
-    """
-
-    data_dir = _dataset_dir("ocean", data_root)
-    with (data_dir / "pacific_data1.pkl").open("rb") as handle:
-        _laplacian, signal_matrix, *_unused = pickle.load(handle)
-    return np.asarray(signal_matrix).T
-
-
 def load_array_dict(
     name: DatasetName,
     data_root: str | Path | None = None,
@@ -277,8 +346,6 @@ def load_array_dict(
         return {"x0": x0, "x1": x1}
     if name == "traffic":
         return {"x1": load_traffic_data(data_root)}
-    if name == "ocean_pacific":
-        return {"x1": load_ocean_pacific_data(data_root)}
     raise ValueError(f"Unknown dataset: {name}")
 
 
@@ -300,8 +367,11 @@ class _BaseDataset(DatasetProtocol):
         split: Split | None = None,
         train_fraction: float = 0.8,
         val_fraction: float = 0.1,
+        split_seed: int = 0,
     ) -> None:
         self.data_root = data_root
+        self._spectral_eigenvectors: np.ndarray | None = None
+        self._spectral_eigenvalues: np.ndarray | None = None
         arrays = load_array_dict(self.NAME, data_root)
         if fields is not None:
             missing = sorted(set(fields) - set(arrays))
@@ -320,10 +390,14 @@ class _BaseDataset(DatasetProtocol):
             raise ValueError(f"Dataset {self.NAME!r} has no samples.")
 
         if split is not None:
-            start, stop = _split_bounds(
-                next(iter(lengths.values())), split, train_fraction, val_fraction
+            indices = _split_indices(
+                next(iter(lengths.values())),
+                split,
+                train_fraction,
+                val_fraction,
+                split_seed,
             )
-            arrays = {name: array[start:stop] for name, array in arrays.items()}
+            arrays = {name: array[indices] for name, array in arrays.items()}
             if next(iter(arrays.values())).shape[0] <= 0:
                 raise ValueError(
                     f"Dataset {self.NAME!r} split {split!r} is empty; adjust fractions."
@@ -350,9 +424,46 @@ class _BaseDataset(DatasetProtocol):
 
         return dict(self._arrays)
 
-    def make_source(self, ordering: Ordering = "shuffle") -> ArraySource:
+    def _activate_spectral_frame(
+        self, eigenvectors: np.ndarray, eigenvalues: np.ndarray
+    ) -> None:
+        eigenvectors = np.asarray(eigenvectors, dtype=np.float64)
+        eigenvalues = np.asarray(eigenvalues, dtype=np.float64)
+        if eigenvectors.ndim != 2 or eigenvalues.shape != (eigenvectors.shape[1],):
+            raise ValueError("spectral basis and eigenvalues have incompatible shapes.")
+        ambient_size = eigenvectors.shape[0]
+        for name, array in self._arrays.items():
+            if array.shape[-1] != ambient_size:
+                raise ValueError(
+                    f"field {name!r} has size {array.shape[-1]}, expected {ambient_size}"
+                )
+        self._spectral_eigenvectors = eigenvectors
+        self._spectral_eigenvalues = eigenvalues
+        self._arrays = {
+            name: _to_host_jax_array(np.asarray(array) @ eigenvectors)
+            for name, array in self._arrays.items()
+        }
+
+    @property
+    def spectral_basis(self) -> np.ndarray | None:
+        return self._spectral_eigenvectors
+
+    @property
+    def spectral_eigenvalues(self) -> np.ndarray | None:
+        return self._spectral_eigenvalues
+
+    def inverse_transform(self, array: np.ndarray | jax.Array) -> np.ndarray:
+        if self._spectral_eigenvectors is None:
+            return np.asarray(array)
+        return np.asarray(array) @ self._spectral_eigenvectors.T
+
+    def make_source(
+        self, ordering: Ordering = "shuffle", *, independent_fields: bool = False
+    ) -> Source[Any]:
         """Return the samples as a Cyreal source; compose transforms elsewhere."""
 
+        if independent_fields:
+            return IndependentArraySource(self.as_array_dict(), ordering=ordering)
         return ArraySource(self.as_array_dict(), ordering=ordering)
 
 
@@ -361,7 +472,8 @@ class BrainDataset(_BaseDataset):
 
     ``comb_unnorm``/``comb`` are recomputed from the binary graph; ``sym``/``rw``
     are normalizations of a weighted graph not shipped in raw form, so they are
-    served from disk.
+    served from disk. Default split fractions reproduce the upstream two-stage
+    protocol: 20% test, then 10% of the remainder for validation.
     """
 
     NAME: ClassVar[DatasetName] = "brain"
@@ -373,27 +485,26 @@ class BrainDataset(_BaseDataset):
         fields: tuple[str, ...] | None = None,
         *,
         split: Split | None = None,
-        train_fraction: float = 0.8,
-        val_fraction: float = 0.1,
+        train_fraction: float = 0.72,
+        val_fraction: float = 0.08,
+        split_seed: int = 0,
         spectral: bool = False,
         laplacian_kind: GraphKind = "default",
     ) -> None:
-        self._spectral_eigenvectors: np.ndarray | None = None
         super().__init__(
             data_root=data_root,
             fields=fields,
             split=split,
             train_fraction=train_fraction,
             val_fraction=val_fraction,
+            split_seed=split_seed,
         )
         if spectral:
             laplacian = self.laplacian(laplacian_kind)
-            _eigvals, eigenvectors = np.linalg.eigh(0.5 * (laplacian + laplacian.T))
-            self._spectral_eigenvectors = eigenvectors
-            self._arrays = {
-                name: _to_host_jax_array(np.asarray(array) @ eigenvectors)
-                for name, array in self._arrays.items()
-            }
+            eigenvalues, eigenvectors = np.linalg.eigh(
+                0.5 * (laplacian + laplacian.T)
+            )
+            self._activate_spectral_frame(eigenvectors, eigenvalues)
 
     def laplacian(self, kind: GraphKind = "default") -> np.ndarray:
         if kind == "default":
@@ -409,12 +520,6 @@ class BrainDataset(_BaseDataset):
     def centroids(self) -> np.ndarray:
         return load_brain_regions_centroids(self.data_root)
 
-    def inverse_transform(self, array: np.ndarray | jax.Array) -> np.ndarray:
-        if self._spectral_eigenvectors is None:
-            return np.asarray(array)
-        return np.asarray(array) @ self._spectral_eigenvectors.T
-
-
 class EarthquakesDataset(_BaseDataset):
     """Earthquake graph signals plus graph Laplacian.
 
@@ -424,6 +529,25 @@ class EarthquakesDataset(_BaseDataset):
 
     NAME: ClassVar[DatasetName] = "earthquakes"
     LAPLACIANS: ClassVar[tuple[str, ...]] = ("comb_unnorm", "comb", "sym", "rw")
+
+    def __init__(
+        self,
+        data_root: str | Path | None = None,
+        fields: tuple[str, ...] | None = None,
+        *,
+        split: Split | None = None,
+        spectral: bool = False,
+        laplacian_kind: GraphKind = "default",
+        **_split_kwargs: Any,
+    ) -> None:
+        # The TFM benchmark reuses all 28 observations for train/val/test.
+        super().__init__(data_root=data_root, fields=fields, split=None)
+        if spectral:
+            laplacian = self.laplacian(laplacian_kind)
+            eigenvalues, eigenvectors = np.linalg.eigh(
+                0.5 * (laplacian + laplacian.T)
+            )
+            self._activate_spectral_frame(eigenvectors, eigenvalues)
 
     def laplacian(self, kind: GraphKind = "default") -> np.ndarray:
         if kind == "default":
@@ -437,13 +561,100 @@ class EarthquakesDataset(_BaseDataset):
 
 
 class OceanDataset(_BaseDataset):
-    """Pacific ocean current snapshots plus Hodge-basis metadata.
+    """Analytic EdgeGP-to-EdgeGP benchmark in the shipped Hodge basis."""
 
-    The operator is a ~19k-edge Hodge Laplacian with no shipped raw incidence;
-    the usable artifact is the shipped Hodge basis exposed via ``eigenpairs``.
-    """
+    NAME: ClassVar[DatasetName] = "ocean"
 
-    NAME: ClassVar[DatasetName] = "ocean_pacific"
+    def __init__(
+        self,
+        data_root: str | Path | None = None,
+        fields: tuple[str, ...] | None = None,
+        *,
+        split: Split | None = None,
+        spectral: bool = True,
+        split_seed: int = 0,
+        **_split_kwargs: Any,
+    ) -> None:
+        if not spectral:
+            raise ValueError("The TFM ocean task is defined in its shipped spectral basis.")
+        if fields is not None and set(fields) != {"x1"}:
+            raise KeyError("OceanDataset only exposes the analytic target field 'x1'.")
+
+        self.data_root = data_root
+        eigenpairs = load_ocean_eigenpairs(data_root)
+        self._eigenpairs = eigenpairs
+        component_order = ("grad", "curl", "harm")
+        vectors = [eigenpairs[f"{name}_vecs"] for name in component_order]
+        values = [eigenpairs[f"{name}_vals"] for name in component_order]
+        self._spectral_eigenvectors = np.concatenate(vectors, axis=0).T.astype(
+            np.float32
+        )
+        self._spectral_eigenvalues = np.concatenate(values).astype(np.float32)
+
+        self._source_sampler = self._make_gp_sampler(
+            harm_sigma=1e-5,
+            grad_sigma=11.808,
+            curl_sigma=12.6,
+            harm_kappa=0.0,
+            grad_kappa=10.36,
+            curl_kappa=9.53,
+        )
+        self._target_sampler = self._make_gp_sampler(
+            harm_sigma=1e-5,
+            grad_sigma=1.0,
+            curl_sigma=1e-5,
+            harm_kappa=0.0,
+            grad_kappa=10.0,
+            curl_kappa=0.0,
+        )
+        sample_count = 25_600 if split == "train" else 512
+        split_offset = {None: 0, "train": 1, "val": 2, "test": 3}[split]
+        samples = self._target_sampler(
+            jax.random.PRNGKey(split_seed + split_offset),
+            sample_count,
+            (self._spectral_eigenvalues.size,),
+            jnp.float32,
+        )
+        self._arrays = {"x1": _to_host_jax_array(samples)}
+
+    def _make_gp_sampler(
+        self,
+        *,
+        harm_sigma: float,
+        grad_sigma: float,
+        curl_sigma: float,
+        harm_kappa: float,
+        grad_kappa: float,
+        curl_kappa: float,
+    ) -> Callable[[jax.Array, int, tuple[int, ...], jnp.dtype], jax.Array]:
+        eigenpairs = self.eigenpairs
+        parameters = {
+            "grad": (grad_sigma, grad_kappa),
+            "curl": (curl_sigma, curl_kappa),
+            "harm": (harm_sigma, harm_kappa),
+        }
+        variances = []
+        for name in ("grad", "curl", "harm"):
+            sigma, kappa = parameters[name]
+            eigenvalues = np.asarray(eigenpairs[f"{name}_vals"])
+            variances.append(sigma * np.exp(-0.5 * kappa**2 * eigenvalues))
+        std = jnp.sqrt(jnp.asarray(np.concatenate(variances), dtype=jnp.float32))
+
+        def sampler(
+            key: jax.Array,
+            n_samples: int,
+            sample_shape: tuple[int, ...],
+            dtype: jnp.dtype,
+        ) -> jax.Array:
+            if sample_shape != (std.size,):
+                raise ValueError(
+                    f"EdgeGP sample shape {(std.size,)} does not match {sample_shape}"
+                )
+            return jr.normal(key, (n_samples, std.size), dtype=dtype) * std.astype(
+                dtype
+            )
+
+        return sampler
 
     def laplacian(self, kind: Literal["default"] = "default") -> np.ndarray:
         raise NotImplementedError(
@@ -452,7 +663,23 @@ class OceanDataset(_BaseDataset):
 
     @property
     def eigenpairs(self) -> dict[str, np.ndarray]:
-        return load_ocean_eigenpairs(self.data_root)
+        return self._eigenpairs
+
+    @property
+    def source_sampler(
+        self,
+    ) -> Callable[[jax.Array, int, tuple[int, ...], jnp.dtype], jax.Array]:
+        return self._source_sampler
+
+    def make_source(
+        self, ordering: Ordering = "shuffle", *, independent_fields: bool = False
+    ) -> Source[Any]:
+        del ordering, independent_fields
+        return SamplerSource(
+            self._target_sampler,
+            steps_per_epoch=len(self),
+            sample_shape=(self._spectral_eigenvalues.size,),
+        )
 
 
 class SingleCellDataset(_BaseDataset):
@@ -463,6 +690,21 @@ class SingleCellDataset(_BaseDataset):
     """
 
     NAME: ClassVar[DatasetName] = "single_cell"
+
+    def __init__(
+        self,
+        data_root: str | Path | None = None,
+        fields: tuple[str, ...] | None = None,
+        *,
+        split: Split | None = None,
+        spectral: bool = True,
+        **_split_kwargs: Any,
+    ) -> None:
+        # This task consists of one source and one target probability vector.
+        super().__init__(data_root=data_root, fields=fields, split=None)
+        if spectral:
+            eigenvectors, eigenvalues = self.eigenpairs
+            self._activate_spectral_frame(eigenvectors, eigenvalues)
 
     def laplacian(self, kind: Literal["default"] = "default") -> np.ndarray:
         raise NotImplementedError(
@@ -491,6 +733,33 @@ class TrafficDataset(_BaseDataset):
 
     NAME: ClassVar[DatasetName] = "traffic"
     LAPLACIANS: ClassVar[tuple[str, ...]] = ("hodge", "hodge_norm")
+
+    def __init__(
+        self,
+        data_root: str | Path | None = None,
+        fields: tuple[str, ...] | None = None,
+        *,
+        split: Split | None = None,
+        train_fraction: float = 0.72,
+        val_fraction: float = 0.08,
+        split_seed: int = 0,
+        spectral: bool = False,
+        laplacian_kind: TrafficKind = "default",
+    ) -> None:
+        super().__init__(
+            data_root=data_root,
+            fields=fields,
+            split=split,
+            train_fraction=train_fraction,
+            val_fraction=val_fraction,
+            split_seed=split_seed,
+        )
+        if spectral:
+            laplacian = self.laplacian(laplacian_kind)
+            eigenvalues, eigenvectors = np.linalg.eigh(
+                0.5 * (laplacian + laplacian.T)
+            )
+            self._activate_spectral_frame(eigenvectors, eigenvalues)
 
     def laplacian(self, kind: TrafficKind = "default") -> np.ndarray:
         if kind == "default":
