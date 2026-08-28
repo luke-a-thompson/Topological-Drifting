@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -20,8 +21,13 @@ from topological_drifting.data.datasets import (
     TrafficDataset,
     _BaseDataset,
 )
-from topological_drifting.models import GCN, ResidualMap, ResidualNN
-from topological_drifting.topology import adjacency_from_comb_unnorm
+from topological_drifting.models import (
+    FewStepDriftingRefiner,
+    GCNReadout,
+    HodgeDecomposedGCNReadout,
+    ResidualMap,
+    ResidualNN,
+)
 from topological_drifting.train.drift_geometries import (
     DriftGeometry,
     EuclideanGeometry,
@@ -35,8 +41,29 @@ ExperimentName = Literal["brain", "earthquakes", "single_cell", "traffic", "ocea
 TaskKind = Literal[
     "empirical_to_empirical", "analytic_to_empirical", "analytic_to_analytic"
 ]
-ModelKind = Literal["residual_nn", "residual_map", "gcn"]
+ModelKind = Literal[
+    "residual_nn",
+    "residual_map",
+    "gcn",
+    "hodge_decomposed_gcn",
+    "few_step_refiner",
+]
 GeometryKind = Literal["euclidean", "hodge"]
+DriftingMethod = Literal["topological_drifting", "euclidean_drifting"]
+
+DRIFTING_METHODS: dict[DriftingMethod, GeometryKind] = {
+    "topological_drifting": "hodge",
+    "euclidean_drifting": "euclidean",
+}
+_METHOD_BY_GEOMETRY: dict[GeometryKind, DriftingMethod] = {
+    geometry: method for method, geometry in DRIFTING_METHODS.items()
+}
+
+
+def method_for_geometry(geometry: GeometryKind) -> DriftingMethod:
+    """Return the reported native method name for a geometry."""
+
+    return _METHOD_BY_GEOMETRY[geometry]
 
 
 @dataclass(frozen=True)
@@ -105,9 +132,37 @@ def resolve_experiment(
     width_size: int | None = None,
     depth: int | None = None,
     model_kind: ModelKind | None = None,
-) -> tuple[_BaseDataset, GCN | ResidualMap | ResidualNN, dict[str, Any]]:
+    gcn_residual_scale: float = 0.1,
+    few_step_steps: int = 4,
+    few_step_kappa: float = 0.0,
+    few_step_width_size: int | None = None,
+    few_step_depth: int | None = None,
+    few_step_control_mode: str = "shared",
+    few_step_condition_on_base: bool = False,
+    few_step_heat_schedule: str = "constant",
+    few_step_velocity_scale: float = 1.0,
+    few_step_freeze_base: bool = True,
+) -> tuple[
+    _BaseDataset,
+    FewStepDriftingRefiner
+    | GCNReadout
+    | HodgeDecomposedGCNReadout
+    | ResidualMap
+    | ResidualNN,
+    dict[str, Any],
+]:
     spec = EXPERIMENTS[name]
+    resolved_model = spec.model if model_kind is None else model_kind
     use_spectral = spec.paper_spectral if spectral is None else spectral
+    if (
+        spectral is None
+        and name in ("brain", "earthquakes")
+        and resolved_model in ("gcn", "few_step_refiner")
+    ):
+        # A spatial GCN should convolve over graph vertices. These tasks use a
+        # full eigensystem, so retaining the standard frame changes neither
+        # dimension nor endpoint protocol.
+        use_spectral = False
     dataset = spec.dataset(
         data_root=data_root,
         split=split,
@@ -118,19 +173,87 @@ def resolve_experiment(
     signal_size = next(iter(dataset.sample_shape.values()))[0]
     model_width = spec.width_size if width_size is None else width_size
     model_depth = spec.depth if depth is None else depth
-    resolved_model = spec.model if model_kind is None else model_kind
     match resolved_model:
-        case "gcn":
+        case "few_step_refiner":
+            if name != "brain":
+                raise ValueError(
+                    "few_step_refiner is currently a focused brain experiment."
+                )
             if use_spectral:
-                raise ValueError("--spectral is not compatible with the brain GCN.")
-            adjacency = adjacency_from_comb_unnorm(dataset.laplacian("comb_unnorm"))
-            model = GCN(
+                raise ValueError(
+                    "few_step_refiner expects the saved spatial brain GCN frame."
+                )
+            operator = jnp.asarray(
+                dataset.laplacian(spec.laplacian_kind), dtype=jnp.float32
+            )
+            base = GCNReadout(
                 signal_size,
                 signal_size,
                 model_width,
                 model_depth,
-                adjacency=adjacency,
+                propagation=operator,
                 key=key,
+                residual_scale=gcn_residual_scale,
+            )
+            model = FewStepDriftingRefiner(
+                base,
+                signal_size,
+                (
+                    model_width
+                    if few_step_width_size is None
+                    else few_step_width_size
+                ),
+                model_depth if few_step_depth is None else few_step_depth,
+                operator,
+                steps=few_step_steps,
+                kappa=few_step_kappa,
+                control_mode=few_step_control_mode,
+                condition_on_base=few_step_condition_on_base,
+                heat_schedule=few_step_heat_schedule,
+                velocity_scale=few_step_velocity_scale,
+                freeze_base=few_step_freeze_base,
+                key=jax.random.fold_in(key, 2),
+            )
+        case "gcn":
+            # Use the same Hodge operator as the drift geometry.
+            # GraphConvolution learns independent degree-zero and degree-one
+            # polynomial terms. In the paper frame that operator is diagonal;
+            # otherwise it acts in node coordinates.
+            if use_spectral:
+                eigenvalues = dataset.spectral_eigenvalues
+                if eigenvalues is None:
+                    raise ValueError("spectral GCN requires Laplacian eigenvalues.")
+                propagation = jnp.asarray(eigenvalues, dtype=jnp.float32)
+            else:
+                propagation = jnp.asarray(
+                    dataset.laplacian(spec.laplacian_kind), dtype=jnp.float32
+                )
+            model = GCNReadout(
+                signal_size,
+                signal_size,
+                model_width,
+                model_depth,
+                propagation=propagation,
+                key=key,
+                residual_scale=gcn_residual_scale,
+            )
+        case "hodge_decomposed_gcn":
+            if not isinstance(dataset, OceanDataset):
+                raise ValueError(
+                    "hodge_decomposed_gcn currently requires the released ocean "
+                    "gradient/curl spectral decomposition."
+                )
+            component_propagations = tuple(
+                jnp.asarray(dataset.eigenpairs[f"{name}_vals"], dtype=jnp.float32)
+                for name in ("grad", "curl", "harm")
+                if dataset.eigenpairs[f"{name}_vals"].size > 0
+            )
+            model = HodgeDecomposedGCNReadout(
+                component_propagations,
+                model_width,
+                model_depth,
+                key=key,
+                residual_scale=gcn_residual_scale,
             )
         case "residual_nn":
             model = make_residual_nn(
@@ -213,6 +336,11 @@ def make_experiment_geometry(
         ) from exc
     return HodgeCochainGeometry(
         laplacian,
+        mass=(
+            dataset.laplacian_mass(spec.laplacian_kind)
+            if isinstance(dataset, TrafficDataset)
+            else None
+        ),
         metric_alpha=metric_alpha,
         smooth_tau=smooth_tau,
         coordinate_basis=getattr(dataset, "spectral_basis", None),

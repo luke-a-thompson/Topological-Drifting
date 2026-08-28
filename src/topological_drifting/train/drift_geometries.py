@@ -31,10 +31,14 @@ class EuclideanGeometry(eqx.Module):
     def displacement(self, x: Array, y: Array) -> Array:
         return y[None, ...] - x[:, None, ...]
 
-    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
-        disp = self.displacement(x, y)
-        sq_dist = jnp.sum(jnp.square(disp), axis=tuple(range(2, disp.ndim)))
-        return jnp.sqrt(jnp.maximum(sq_dist, eps))
+    def distance(self, x: Array, y: Array, eps: float = 1e-8) -> Array:
+        x_flat = x.reshape(x.shape[0], -1)
+        y_flat = y.reshape(y.shape[0], -1)
+        xydot = jnp.einsum("nd,md->nm", x_flat, y_flat)
+        xnorms = jnp.einsum("nd,nd->n", x_flat, x_flat)
+        ynorms = jnp.einsum("md,md->m", y_flat, y_flat)
+        sq_dist = xnorms[:, None] + ynorms[None, :] - 2.0 * xydot
+        return jnp.sqrt(jnp.clip(sq_dist, min=eps))
 
     def update(self, x: Array, v: Array, step_size: float) -> Array:
         return x + step_size * v
@@ -113,7 +117,7 @@ class HodgeCochainGeometry(eqx.Module):
         disp = y[None, ...] - x[:, None, ...]
         return self._apply_cell_matrix(self.smoother, disp)
 
-    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
+    def distance(self, x: Array, y: Array, eps: float = 1e-8) -> Array:
         disp = y[None, ...] - x[:, None, ...]
         sq_dist = self._sq_norm(disp, leading_ndim=2)
         return jnp.sqrt(jnp.maximum(sq_dist, eps))
@@ -163,7 +167,7 @@ class SpectralHodgeCochainGeometry(eqx.Module):
         self._check_shape(y)
         return (y[None, ...] - x[:, None, ...]) * self.smoother
 
-    def distance(self, x: Array, y: Array, eps: float = 1e-12) -> Array:
+    def distance(self, x: Array, y: Array, eps: float = 1e-8) -> Array:
         disp = y[None, ...] - x[:, None, ...]
         self._check_shape(disp)
         sq_dist = jnp.sum(jnp.square(disp) * self.metric, axis=-1)
@@ -176,6 +180,92 @@ class SpectralHodgeCochainGeometry(eqx.Module):
         disp = y - x
         self._check_shape(disp)
         return jnp.sum(jnp.square(disp) * self.metric, axis=-1)
+
+
+class LowRankHodgeCochainGeometry(eqx.Module):
+    """Ambient Hodge geometry backed by a truncated orthonormal eigensystem.
+
+    This is the ambient-coordinate counterpart of
+    :class:`SpectralHodgeCochainGeometry`.  It keeps the Euclidean metric and
+    identity heat action on the unrepresented orthogonal complement, while
+    applying the Hodge/Sobolev correction and heat smoothing on the retained
+    modes.  It therefore avoids materialising a dense ambient Laplacian for
+    meshes such as the 19,023-edge ocean complex.
+    """
+
+    basis: Array
+    metric_correction: Array
+    smoother_correction: Array
+    cells: int = eqx.field(static=True)
+    modes: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        eigenvectors: Array,
+        eigenvalues: Array,
+        *,
+        metric_alpha: float = 0.1,
+        smooth_tau: float = 0.5,
+    ) -> None:
+        basis = jnp.asarray(eigenvectors, dtype=jnp.float32)
+        eigenvalues = jnp.asarray(eigenvalues, dtype=jnp.float32)
+        if basis.ndim != 2 or basis.shape[1] == 0:
+            raise ValueError(
+                "eigenvectors must have shape [ambient_cells, retained_modes]."
+            )
+        if eigenvalues.shape != (basis.shape[1],):
+            raise ValueError("eigenvectors and eigenvalues have incompatible shapes.")
+        if metric_alpha < 0.0 or smooth_tau < 0.0:
+            raise ValueError("metric_alpha and smooth_tau must be non-negative.")
+
+        eigenvalues = jnp.maximum(eigenvalues, 0.0)
+        self.basis = basis
+        self.metric_correction = metric_alpha * eigenvalues
+        self.smoother_correction = jnp.exp(-smooth_tau * eigenvalues) - 1.0
+        self.cells = int(basis.shape[0])
+        self.modes = int(basis.shape[1])
+
+    def _check_shape(self, x: Array) -> None:
+        if x.shape[-1] != self.cells:
+            raise ValueError(
+                f"expected a final ambient axis of length {self.cells}, got {x.shape}"
+            )
+
+    def _analysis(self, x: Array) -> Array:
+        return jnp.einsum("...c,cm->...m", x, self.basis)
+
+    def _synthesis(self, coefficients: Array) -> Array:
+        return jnp.einsum("...m,cm->...c", coefficients, self.basis)
+
+    def displacement(self, x: Array, y: Array) -> Array:
+        self._check_shape(x)
+        self._check_shape(y)
+        disp = y[None, ...] - x[:, None, ...]
+        correction = self._analysis(disp) * self.smoother_correction
+        return disp + self._synthesis(correction)
+
+    def distance(self, x: Array, y: Array, eps: float = 1e-8) -> Array:
+        self._check_shape(x)
+        self._check_shape(y)
+        disp = y[None, ...] - x[:, None, ...]
+        spectral = self._analysis(disp)
+        sq_dist = jnp.sum(jnp.square(disp), axis=-1)
+        sq_dist = sq_dist + jnp.sum(
+            jnp.square(spectral) * self.metric_correction, axis=-1
+        )
+        return jnp.sqrt(jnp.maximum(sq_dist, eps))
+
+    def update(self, x: Array, v: Array, step_size: float) -> Array:
+        return x + step_size * v
+
+    def paired_sq_distance(self, x: Array, y: Array) -> Array:
+        self._check_shape(x)
+        self._check_shape(y)
+        disp = y - x
+        spectral = self._analysis(disp)
+        return jnp.sum(jnp.square(disp), axis=-1) + jnp.sum(
+            jnp.square(spectral) * self.metric_correction, axis=-1
+        )
 
 
 def hodge_heat_kernel(laplacian: Array, mass: Array, tau: float) -> Array:
@@ -194,6 +284,9 @@ def hodge_heat_kernel(laplacian: Array, mass: Array, tau: float) -> Array:
     heat_symmetric = (
         eigvecs * jnp.exp(-tau * jnp.maximum(eigvals, 0.0))
     ) @ eigvecs.T
+    # GPU matrix multiplication may use reduced-precision products. Restore
+    # the exact symmetry required by the mass-self-adjoint similarity transform.
+    heat_symmetric = 0.5 * (heat_symmetric + heat_symmetric.T)
     return inv_sqrt_mass[:, None] * heat_symmetric * sqrt_mass[None, :]
 
 
@@ -287,11 +380,14 @@ def hodge_sobolev_metric(
     mass: Array,
     metric_alpha: float,
 ) -> Array:
-    """Construct ``M + alpha * Delta`` as a dense 0-cell metric."""
+    """Construct ``M + alpha * M Delta`` as a dense cell metric."""
 
     mass_matrix = jnp.diag(mass)
+    # Elementwise diagonal scaling is exact in float32. Dense diagonal
+    # matmuls may use TF32 on GPU and needlessly perturb this sparse operation.
+    weighted_laplacian = mass[:, None] * laplacian
     cell_metric = mass_matrix + metric_alpha * 0.5 * (
-        mass_matrix @ laplacian + laplacian.T @ mass_matrix
+        weighted_laplacian + weighted_laplacian.T
     )
     return 0.5 * (cell_metric + cell_metric.T)
 

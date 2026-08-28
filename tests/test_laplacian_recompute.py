@@ -23,6 +23,10 @@ from topological_drifting.data.datasets import (
     load_earthquakes_laplacian,
     load_traffic_laplacian,
 )
+from topological_drifting.topology import (
+    infer_self_adjoint_mass,
+    symmetric_laplacian,
+)
 
 
 def test_brain_comb_unnorm_matches_shipped() -> None:
@@ -54,6 +58,22 @@ def test_traffic_hodge_is_b1_gram() -> None:
     assert np.allclose(computed, b1.T @ b1)
     # Distinct from the shipped normalized operator, which we keep as hodge_norm.
     assert not np.allclose(computed, load_traffic_laplacian())
+
+
+def test_traffic_normalized_hodge_has_mass_symmetric_psd_form() -> None:
+    laplacian = load_traffic_laplacian()
+    mass = infer_self_adjoint_mass(laplacian)
+    symmetric = symmetric_laplacian(laplacian, mass)
+
+    assert np.all(mass > 0.0)
+    assert np.allclose(
+        mass[:, None] * laplacian,
+        laplacian.T * mass[None, :],
+        atol=1e-12,
+    )
+    assert np.allclose(symmetric, symmetric.T, atol=1e-12)
+    assert np.linalg.eigvalsh(symmetric)[0] >= -1e-12
+    assert not np.allclose(symmetric, 0.5 * (laplacian + laplacian.T))
 
 
 def test_capabilities_are_advertised() -> None:

@@ -38,7 +38,11 @@ def _load_metric_deps():
 
 
 def _flatten_samples(samples: Any) -> np.ndarray:
-    array = np.asarray(samples, dtype=np.float32)
+    # The released TFM experiments evaluate in float64.  This matters for the
+    # debiased p=2 Sinkhorn divergence: in float32, small positive values in the
+    # single-cell PHATE metric can round below zero and make checkpoint ranking
+    # degenerate after the square root.
+    array = np.asarray(samples, dtype=np.float64)
     if array.ndim == 0:
         raise ValueError("samples must have a leading sample axis")
     return array.reshape(array.shape[0], -1)
@@ -47,7 +51,7 @@ def _flatten_samples(samples: Any) -> np.ndarray:
 def _as_1d_weights(weights: Any | None) -> np.ndarray | None:
     if weights is None:
         return None
-    array = np.asarray(weights, dtype=np.float32).reshape(-1)
+    array = np.asarray(weights, dtype=np.float64).reshape(-1)
     total = float(array.sum())
     if total <= 0.0:
         raise ValueError("weights must have positive total mass")
@@ -67,6 +71,7 @@ def sinkhorn_wasserstein(
     pred_weights: Any | None = None,
     target_weights: Any | None = None,
     blur: float = 0.05,
+    p2_scaling: float = 0.9,
     backend: str = "auto",
     device: str | None = None,
 ) -> dict[str, float]:
@@ -76,8 +81,8 @@ def sinkhorn_wasserstein(
     pred_np = _flatten_samples(pred)
     target_np = _flatten_samples(target)
 
-    pred_t = torch.as_tensor(pred_np, dtype=torch.float32, device=device)
-    target_t = torch.as_tensor(target_np, dtype=torch.float32, device=device)
+    pred_t = torch.as_tensor(pred_np, dtype=torch.float64, device=device)
+    target_t = torch.as_tensor(target_np, dtype=torch.float64, device=device)
     pred_w = _as_1d_weights(pred_weights)
     target_w = _as_1d_weights(target_weights)
 
@@ -88,20 +93,37 @@ def sinkhorn_wasserstein(
     ):
         raise ValueError("weights must match the number of samples")
 
+    if not 0.0 < p2_scaling < 1.0:
+        raise ValueError("p2_scaling must lie strictly between zero and one")
+
     def compute(p: int) -> float:
-        loss = SamplesLoss(loss="sinkhorn", p=p, blur=blur, backend=backend)
+        kwargs = {}
+        if p == 2:
+            # GeomLoss documents scaling=.5 as an aggressive approximation and
+            # recommends values above .9 when accuracy matters.  The aggressive
+            # descent can make its theoretically nonnegative debiased divergence
+            # negative on the single-cell PHATE clouds.
+            kwargs["scaling"] = p2_scaling
+        loss = SamplesLoss(
+            loss="sinkhorn", p=p, blur=blur, backend=backend, **kwargs
+        )
         if pred_w is None:
             value = loss(pred_t, target_t)
         else:
             value = loss(
-                torch.as_tensor(pred_w, dtype=torch.float32, device=device),
+                torch.as_tensor(pred_w, dtype=torch.float64, device=device),
                 pred_t,
-                torch.as_tensor(target_w, dtype=torch.float32, device=device),
+                torch.as_tensor(target_w, dtype=torch.float64, device=device),
                 target_t,
             )
         return float(value.detach().cpu())
 
     w2 = compute(2)
+    if w2 < -1e-10:
+        raise FloatingPointError(
+            f"p=2 Sinkhorn divergence is materially negative ({w2}); "
+            "refusing to hide an invalid checkpoint score."
+        )
     return {"w1": compute(1), "sqrt_w2": float(np.sqrt(max(w2, 0.0)))}
 
 
@@ -116,7 +138,9 @@ def endpoint_wasserstein(
     sampler: SourceSampler | None = None,
     output_transform: Callable[[Any], Any] | None = None,
     blur: float = 0.05,
+    p2_scaling: float = 0.9,
     backend: str = "auto",
+    device: str | None = None,
 ) -> dict[str, float]:
     """Score one batch of generated endpoints against its targets (W1/sqrt-W2).
 
@@ -135,7 +159,9 @@ def endpoint_wasserstein(
         np.asarray(pred)[valid],
         np.asarray(target_array)[valid],
         blur=blur,
+        p2_scaling=p2_scaling,
         backend=backend,
+        device=device,
     )
 
 
@@ -149,10 +175,12 @@ def evaluate_endpoint_wasserstein(
     sampler: SourceSampler | None = None,
     output_transform: Callable[[Any], Any] | None = None,
     n_samples: int = 512,
-    repeats: int = 16,
+    repeats: int = 1,
     resample_target: bool = False,
     blur: float = 0.05,
+    p2_scaling: float = 0.9,
     backend: str = "auto",
+    device: str | None = None,
 ) -> dict[str, float | int]:
     """Evaluate generated endpoints against target samples with W1/sqrt-W2.
 
@@ -180,7 +208,9 @@ def evaluate_endpoint_wasserstein(
             target=target,
             output_transform=output_transform,
             blur=blur,
+            p2_scaling=p2_scaling,
             backend=backend,
+            device=device,
         )
         return {
             "w1_mean": metric["w1"],
@@ -242,7 +272,9 @@ def evaluate_endpoint_wasserstein(
                 pred,
                 current_target,
                 blur=blur,
+                p2_scaling=p2_scaling,
                 backend=backend,
+                device=device,
             )
         )
 
@@ -270,7 +302,9 @@ def evaluate_single_cell_phate_wasserstein(
     target: str = "x1",
     output_transform: Callable[[Any], Any] | None = None,
     blur: float = 0.05,
+    p2_scaling: float = 0.9,
     backend: str = "auto",
+    device: str | None = None,
 ) -> dict[str, float]:
     """Reproduce TFM's day-wise single-cell PHATE endpoint metric.
 
@@ -299,7 +333,9 @@ def evaluate_single_cell_phate_wasserstein(
             phate[predicted_times == day],
             phate[true_times == day],
             blur=blur,
+            p2_scaling=p2_scaling,
             backend=backend,
+            device=device,
         )
         result[f"W1_{day}"] = metric["w1"]
         result[f"W2_{day}"] = metric["sqrt_w2"]

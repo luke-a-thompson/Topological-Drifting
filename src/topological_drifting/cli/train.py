@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -25,6 +26,8 @@ import optax
 
 import topological_drifting.train.loop as train_loop
 from topological_drifting.train import (
+    SpectralHodgeCochainGeometry,
+    componentwise_drifting_loss,
     drifting_loss,
     evaluate_endpoint_wasserstein,
     evaluate_single_cell_phate_wasserstein,
@@ -32,8 +35,13 @@ from topological_drifting.train import (
     make_eval_loader,
     make_loader,
     train,
+    trajectory_drifting_loss,
 )
-from topological_drifting.train.experiments import EXPERIMENTS, resolve_experiment
+from topological_drifting.train.experiments import (
+    EXPERIMENTS,
+    method_for_geometry,
+    resolve_experiment,
+)
 
 
 def parse_temps(value: str) -> tuple[float, ...]:
@@ -120,7 +128,83 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-clip", type=float)
     parser.add_argument("--width-size", type=int)
     parser.add_argument("--depth", type=int)
-    parser.add_argument("--model-kind", choices=("residual_nn", "residual_map", "gcn"))
+    parser.add_argument(
+        "--model-kind",
+        choices=(
+            "residual_nn",
+            "residual_map",
+            "gcn",
+            "hodge_decomposed_gcn",
+            "few_step_refiner",
+        ),
+    )
+    parser.add_argument(
+        "--gcn-residual-scale",
+        type=float,
+        default=0.1,
+        help="Scale of the zero-initialized additive GCN correction.",
+    )
+    parser.add_argument(
+        "--few-step-steps",
+        type=int,
+        default=4,
+        help="Number of inference-time refinement steps in the hybrid model.",
+    )
+    parser.add_argument(
+        "--few-step-kappa",
+        type=float,
+        default=0.0,
+        help="Hodge heat strength; zero is the matched Euclidean control.",
+    )
+    parser.add_argument(
+        "--few-step-width-size",
+        type=int,
+        help="Refiner width, independently of the loaded base architecture.",
+    )
+    parser.add_argument(
+        "--few-step-depth",
+        type=int,
+        help="Refiner depth, independently of the loaded base architecture.",
+    )
+    parser.add_argument(
+        "--few-step-control-mode",
+        choices=("shared", "untied"),
+        default="shared",
+    )
+    parser.add_argument(
+        "--few-step-condition-on-base",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--few-step-heat-schedule",
+        choices=("constant", "frontloaded"),
+        default="constant",
+    )
+    parser.add_argument(
+        "--few-step-velocity-scale",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
+        "--few-step-freeze-base",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--few-step-intermediate-loss-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Total auxiliary Drifting-loss weight shared by intermediate "
+            "refinement states; zero trains only the final state."
+        ),
+    )
+    parser.add_argument(
+        "--base-checkpoint",
+        type=Path,
+        help="Frozen one-step GCN checkpoint used by --model-kind=few_step_refiner.",
+    )
     parser.add_argument(
         "--temps",
         type=parse_temps,
@@ -146,6 +230,14 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument(
+        "--componentwise-hodge-loss",
+        action="store_true",
+        help=(
+            "Build independent Drifting fields for released Hodge components; "
+            "currently supported by ocean with hodge_decomposed_gcn."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--data-root", type=Path)
     parser.add_argument(
@@ -157,11 +249,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--metric-samples",
         type=int,
-        default=512,
-        help="Generated endpoint sample count.",
+        help=(
+            "Override the released-TFM endpoint sample count. By default, "
+            "analytic-to-empirical tasks use the full empirical target and "
+            "analytic-to-analytic tasks use 512 samples."
+        ),
     )
-    parser.add_argument("--metric-repeats", type=int, default=16)
+    parser.add_argument(
+        "--metric-repeats",
+        type=int,
+        help="Override the released-TFM default of one endpoint evaluation.",
+    )
     parser.add_argument("--metric-blur", type=float, default=0.05)
+    parser.add_argument(
+        "--metric-p2-scaling",
+        type=float,
+        default=0.9,
+        help=(
+            "GeomLoss epsilon-scaling ratio for p=2. The accuracy-oriented "
+            "0.9 setting avoids negative approximate Sinkhorn divergences."
+        ),
+    )
+    parser.add_argument(
+        "--metric-device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help=(
+            "Device for the Sinkhorn metric. 'auto' follows the selected JAX "
+            "backend, matching released TFM GPU evaluation in GPU runs."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        type=Path,
+        help=(
+            "Persist the selected model here. Benchmark runs default to an "
+            ".eqx file beside their JSON record."
+        ),
+    )
     parser.add_argument(
         "--benchmark-json",
         type=Path,
@@ -175,6 +300,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    method = method_for_geometry(args.geometry)
+    if args.model_kind == "few_step_refiner":
+        method = (
+            "topological_few_step_hybrid"
+            if args.few_step_kappa > 0.0
+            else "euclidean_few_step_hybrid"
+        )
+        if args.base_checkpoint is None:
+            raise ValueError("few_step_refiner requires --base-checkpoint.")
+        if args.few_step_freeze_base and args.optimizer == "adamw":
+            raise ValueError(
+                "few_step_refiner requires --optimizer adam so the frozen base "
+                "is not changed by decoupled weight decay."
+            )
+        if args.few_step_intermediate_loss_weight < 0.0:
+            raise ValueError(
+                "--few-step-intermediate-loss-weight must be non-negative."
+            )
+    elif args.base_checkpoint is not None:
+        raise ValueError("--base-checkpoint requires --model-kind=few_step_refiner.")
+    elif args.few_step_intermediate_loss_weight != 0.0:
+        raise ValueError(
+            "--few-step-intermediate-loss-weight requires "
+            "--model-kind=few_step_refiner."
+        )
     benchmark_started_at = datetime.now(timezone.utc).isoformat()
     if args.inference_batch_size <= 0 or args.inference_repeats <= 0:
         raise ValueError("inference batch size and repeats must be positive")
@@ -194,7 +344,21 @@ def main(argv: list[str] | None = None) -> None:
         width_size=args.width_size,
         depth=args.depth,
         model_kind=args.model_kind,
+        gcn_residual_scale=args.gcn_residual_scale,
+        few_step_steps=args.few_step_steps,
+        few_step_kappa=args.few_step_kappa,
+        few_step_width_size=args.few_step_width_size,
+        few_step_depth=args.few_step_depth,
+        few_step_control_mode=args.few_step_control_mode,
+        few_step_condition_on_base=args.few_step_condition_on_base,
+        few_step_heat_schedule=args.few_step_heat_schedule,
+        few_step_velocity_scale=args.few_step_velocity_scale,
+        few_step_freeze_base=args.few_step_freeze_base,
     )
+    if args.model_kind == "few_step_refiner":
+        base_checkpoint = args.base_checkpoint.expanduser().resolve()
+        loaded_base = train_loop.load_model(base_checkpoint, model.base)
+        model = eqx.tree_at(lambda candidate: candidate.base, model, loaded_base)
     use_spectral = train_ds.spectral_basis is not None
     requested_batch_size = spec.batch_size if args.batch_size is None else args.batch_size
     batch_size = min(requested_batch_size, len(train_ds))
@@ -214,18 +378,74 @@ def main(argv: list[str] | None = None) -> None:
         smooth_tau=args.smooth_tau,
     )
 
-    loss_fn = partial(
-        drifting_loss,
-        geometry=geometry,
-        temps=args.temps,
-        normalize_distances=args.normalize_distances,
-        kernel_normalization=args.kernel_normalization,
-        normalize_drift=args.normalize_drift,
+    common_loss_kwargs = {
+        "temps": args.temps,
+        "normalize_distances": args.normalize_distances,
+        "kernel_normalization": args.kernel_normalization,
+        "normalize_drift": args.normalize_drift,
         **loss_kwargs,
-    )
+    }
+    if args.componentwise_hodge_loss:
+        if not (
+            args.experiment == "ocean"
+            and args.geometry == "hodge"
+            and args.model_kind == "hodge_decomposed_gcn"
+        ):
+            raise ValueError(
+                "--componentwise-hodge-loss requires ocean, --geometry hodge, "
+                "and --model-kind hodge_decomposed_gcn."
+            )
+        component_eigenvalues = tuple(
+            train_ds.eigenpairs[f"{name}_vals"]
+            for name in ("grad", "curl", "harm")
+            if train_ds.eigenpairs[f"{name}_vals"].size > 0
+        )
+        component_geometries = tuple(
+            SpectralHodgeCochainGeometry(
+                values,
+                metric_alpha=args.metric_alpha,
+                smooth_tau=args.smooth_tau,
+            )
+            for values in component_eigenvalues
+        )
+        loss_fn = partial(
+            componentwise_drifting_loss,
+            geometries=component_geometries,
+            component_sizes=tuple(len(values) for values in component_eigenvalues),
+            **common_loss_kwargs,
+        )
+    elif args.model_kind == "few_step_refiner" and (
+        args.few_step_intermediate_loss_weight > 0.0
+    ):
+        loss_fn = partial(
+            trajectory_drifting_loss,
+            geometry=geometry,
+            intermediate_weight=args.few_step_intermediate_loss_weight,
+            **common_loss_kwargs,
+        )
+    else:
+        loss_fn = partial(drifting_loss, geometry=geometry, **common_loss_kwargs)
     output_transform = val_ds.inverse_transform if use_spectral else None
+    metric_device = (
+        ("cuda" if jax.default_backend() == "gpu" else "cpu")
+        if args.metric_device == "auto"
+        else args.metric_device
+    )
     selection_time_s = 0.0
     loss_evaluation_time_s = 0.0
+
+    def endpoint_schedule(dataset) -> tuple[int, int, bool]:
+        resample_target = spec.task == "analytic_to_analytic"
+        released_samples = 512 if resample_target else len(dataset)
+        samples = (
+            released_samples
+            if args.metric_samples is None
+            else args.metric_samples
+        )
+        repeats = 1 if args.metric_repeats is None else args.metric_repeats
+        if samples <= 0 or repeats <= 0:
+            raise ValueError("metric samples and repeats must be positive")
+        return samples, repeats, resample_target
 
     def validation_endpoint_metric(candidate, key):
         nonlocal selection_time_s
@@ -236,21 +456,26 @@ def main(argv: list[str] | None = None) -> None:
                 val_ds,
                 key=key,
                 blur=args.metric_blur,
+                p2_scaling=args.metric_p2_scaling,
                 output_transform=output_transform,
+                device=metric_device,
             )
             jax.block_until_ready(jnp.asarray(metrics["W2_4"]))
             selection_time_s += time.perf_counter() - start
             return float(metrics["W2_4"])
+        metric_samples, _metric_repeats, resample_target = endpoint_schedule(val_ds)
         metrics = evaluate_endpoint_wasserstein(
             candidate,
             val_ds,
             key=key,
             **loss_kwargs,
-            n_samples=args.metric_samples,
+            n_samples=metric_samples,
             repeats=1,
-            resample_target=spec.task == "analytic_to_analytic",
+            resample_target=resample_target,
             blur=args.metric_blur,
+            p2_scaling=args.metric_p2_scaling,
             output_transform=output_transform,
+            device=metric_device,
         )
         jax.block_until_ready(jnp.asarray(metrics["w1_mean"]))
         selection_time_s += time.perf_counter() - start
@@ -273,8 +498,25 @@ def main(argv: list[str] | None = None) -> None:
         independent_fields=spec.task == "empirical_to_empirical",
     )
     train_loop.evaluate = measured_evaluate
+    persistent_checkpoint = args.checkpoint_path
+    if persistent_checkpoint is None and args.benchmark_json is not None:
+        persistent_checkpoint = args.benchmark_json.with_suffix(".eqx")
+    if persistent_checkpoint is not None:
+        persistent_checkpoint = persistent_checkpoint.expanduser().resolve()
+        persistent_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_context = nullcontext(None)
+    else:
+        checkpoint_context = tempfile.TemporaryDirectory(
+            prefix="topological-drifting-"
+        )
+
     try:
-        with tempfile.TemporaryDirectory(prefix="topological-drifting-") as tmpdir:
+        with checkpoint_context as tmpdir:
+            checkpoint_path = (
+                persistent_checkpoint
+                if persistent_checkpoint is not None
+                else Path(tmpdir) / "best.eqx"
+            )
             if args.optimizer == "adamw":
                 optimizer = optax.adamw(
                     args.lr, weight_decay=args.weight_decay
@@ -295,7 +537,7 @@ def main(argv: list[str] | None = None) -> None:
                 val_loader=make_eval_loader(val_ds, batch_size),
                 test_loader=make_eval_loader(test_ds, batch_size),
                 epochs=args.epochs,
-                checkpoint_path=Path(tmpdir) / "best.eqx",
+                checkpoint_path=checkpoint_path,
                 selection_fn=validation_endpoint_metric,
                 progress=True,
             )
@@ -307,20 +549,25 @@ def main(argv: list[str] | None = None) -> None:
     train_key, metric_key = jr.split(train_key)
     metric_start = time.perf_counter()
     output_transform = test_ds.inverse_transform if use_spectral else None
+    metric_samples, metric_repeats, resample_target = endpoint_schedule(test_ds)
     if args.experiment == "single_cell":
         checkpoint_metrics = evaluate_single_cell_phate_wasserstein(
             checkpoint_model,
             test_ds,
             key=metric_key,
             blur=args.metric_blur,
+            p2_scaling=args.metric_p2_scaling,
             output_transform=output_transform,
+            device=metric_device,
         )
         final_metrics = evaluate_single_cell_phate_wasserstein(
             final_model,
             test_ds,
             key=metric_key,
             blur=args.metric_blur,
+            p2_scaling=args.metric_p2_scaling,
             output_transform=output_transform,
+            device=metric_device,
         )
     else:
         checkpoint_metrics = evaluate_endpoint_wasserstein(
@@ -328,26 +575,31 @@ def main(argv: list[str] | None = None) -> None:
             test_ds,
             key=metric_key,
             **loss_kwargs,
-            n_samples=args.metric_samples,
-            repeats=args.metric_repeats,
-            resample_target=spec.task == "analytic_to_analytic",
+            n_samples=metric_samples,
+            repeats=metric_repeats,
+            resample_target=resample_target,
             blur=args.metric_blur,
+            p2_scaling=args.metric_p2_scaling,
             output_transform=output_transform,
+            device=metric_device,
         )
         final_metrics = evaluate_endpoint_wasserstein(
             final_model,
             test_ds,
             key=metric_key,
             **loss_kwargs,
-            n_samples=args.metric_samples,
-            repeats=args.metric_repeats,
-            resample_target=spec.task == "analytic_to_analytic",
+            n_samples=metric_samples,
+            repeats=metric_repeats,
+            resample_target=resample_target,
             blur=args.metric_blur,
+            p2_scaling=args.metric_p2_scaling,
             output_transform=output_transform,
+            device=metric_device,
         )
     metric_time_s = time.perf_counter() - metric_start
     best_epoch = int(history["best_epoch"][0]) + 1
     print()
+    print(f"Method: {method}")
     print(f"Experiment: {args.experiment}")
     print(f"Frame: {'spectral' if use_spectral else 'standard'}")
     print(f"Best checkpoint epoch: {best_epoch}/{args.epochs}")
@@ -441,15 +693,28 @@ def main(argv: list[str] | None = None) -> None:
         benchmark = {
             "schema_version": 2,
             "status": "complete",
-            "baseline": "topological_drifting",
-            "method": "drifting",
+            "baseline": method,
+            "method": method,
             "task": args.experiment,
             "started_at": benchmark_started_at,
             "host": socket.gethostname(),
             **_git_provenance(),
             "configuration": {
                 **vars(args),
+                "drift_estimator": "paper",
                 "frame": "spectral" if use_spectral else "standard",
+                "laplacian_kind": spec.laplacian_kind,
+                "mass_weighted_spectral_frame": (
+                    args.experiment == "traffic"
+                    and spec.laplacian_kind == "hodge_norm"
+                    and use_spectral
+                ),
+                "endpoint_protocol": "released_tfm",
+                "sinkhorn_p2_scaling": args.metric_p2_scaling,
+                "resolved_metric_samples": metric_samples,
+                "resolved_metric_repeats": metric_repeats,
+                "resample_target": resample_target,
+                "resolved_metric_device": metric_device,
                 "resolved_batch_size": batch_size,
                 "resolved_width_size": (
                     spec.width_size
@@ -493,11 +758,33 @@ def main(argv: list[str] | None = None) -> None:
                     "final": endpoint_metrics(final_metrics),
                 },
             },
+            "checkpoint": (
+                None
+                if persistent_checkpoint is None
+                else {
+                    "path": str(persistent_checkpoint),
+                    "sha256": hashlib.sha256(
+                        persistent_checkpoint.read_bytes()
+                    ).hexdigest(),
+                }
+            ),
             "inference": {
-                "measurement": "one_step_generator",
+                "measurement": (
+                    (
+                        "frozen_base_plus_few_step_refiner"
+                        if args.few_step_freeze_base
+                        else "fine_tuned_base_plus_few_step_refiner"
+                    )
+                    if args.model_kind == "few_step_refiner"
+                    else "one_step_generator"
+                ),
                 "batch_size": args.inference_batch_size,
                 "source": inference_source,
-                "solver_steps": 1,
+                "solver_steps": (
+                    args.few_step_steps + 1
+                    if args.model_kind == "few_step_refiner"
+                    else 1
+                ),
                 "warmup": args.inference_warmup,
                 "repeats": args.inference_repeats,
                 "compile_seconds": compile_time_s,

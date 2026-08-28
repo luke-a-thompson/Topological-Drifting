@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Literal
 
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 GraphLaplacianKind = Literal["comb_unnorm", "comb", "sym", "rw"]
@@ -87,3 +88,99 @@ def hodge_laplacian(incidence_b1: Array) -> Array:
 
     incidence_b1 = _as_float(incidence_b1)
     return incidence_b1.T @ incidence_b1
+
+
+def infer_self_adjoint_mass(
+    laplacian: Array | np.ndarray,
+    *,
+    atol: float = 1e-12,
+    rtol: float = 1e-9,
+) -> np.ndarray:
+    """Infer diagonal masses ``M`` satisfying ``M L = L.T M``.
+
+    Random-walk-normalized graph and Hodge Laplacians need not be symmetric in
+    the standard Euclidean coordinates. They are instead self-adjoint in a
+    weighted inner product. This routine recovers a positive diagonal mass from
+    pairwise detailed balance. Each connected component is normalized
+    independently; that arbitrary scale cancels from the corresponding
+    symmetric similarity transform.
+    """
+
+    operator = np.asarray(laplacian, dtype=np.float64)
+    if operator.ndim != 2 or operator.shape[0] != operator.shape[1]:
+        raise ValueError("laplacian must be a square matrix.")
+    if not np.isfinite(operator).all():
+        raise ValueError("laplacian must contain only finite values.")
+
+    support = np.abs(operator) > atol
+    np.fill_diagonal(support, False)
+    if not np.array_equal(support, support.T):
+        raise ValueError("laplacian must have symmetric off-diagonal support.")
+
+    size = operator.shape[0]
+    log_mass = np.full(size, np.nan, dtype=np.float64)
+    for root in range(size):
+        if np.isfinite(log_mass[root]):
+            continue
+        log_mass[root] = 0.0
+        component = [root]
+        stack = [root]
+        while stack:
+            row = stack.pop()
+            for column in np.flatnonzero(support[row]):
+                forward = operator[row, column]
+                reverse = operator[column, row]
+                if forward * reverse <= 0.0:
+                    raise ValueError(
+                        "laplacian is not diagonally symmetrizable with "
+                        "positive masses."
+                    )
+                candidate = (
+                    log_mass[row]
+                    + np.log(np.abs(forward))
+                    - np.log(np.abs(reverse))
+                )
+                if not np.isfinite(log_mass[column]):
+                    log_mass[column] = candidate
+                    component.append(int(column))
+                    stack.append(int(column))
+                elif not np.isclose(
+                    log_mass[column], candidate, atol=atol, rtol=rtol
+                ):
+                    raise ValueError(
+                        "laplacian does not satisfy diagonal detailed balance."
+                    )
+
+        component_index = np.asarray(component, dtype=np.int64)
+        log_mass[component_index] -= np.max(log_mass[component_index])
+
+    mass = np.exp(log_mass)
+    weighted = mass[:, None] * operator
+    if not np.allclose(weighted, weighted.T, atol=atol, rtol=rtol):
+        raise ValueError("inferred mass does not make the laplacian self-adjoint.")
+    return mass
+
+
+def symmetric_laplacian(
+    laplacian: Array | np.ndarray,
+    mass: Array | np.ndarray,
+    *,
+    atol: float = 1e-12,
+    rtol: float = 1e-9,
+) -> np.ndarray:
+    """Return the mass-orthonormal form ``M^(1/2) L M^(-1/2)``."""
+
+    operator = np.asarray(laplacian, dtype=np.float64)
+    mass = np.asarray(mass, dtype=np.float64)
+    if operator.ndim != 2 or operator.shape[0] != operator.shape[1]:
+        raise ValueError("laplacian must be a square matrix.")
+    if mass.shape != (operator.shape[0],):
+        raise ValueError("mass must have one positive entry per Laplacian row.")
+    if not np.isfinite(mass).all() or np.any(mass <= 0.0):
+        raise ValueError("mass entries must be finite and positive.")
+
+    sqrt_mass = np.sqrt(mass)
+    symmetric = sqrt_mass[:, None] * operator / sqrt_mass[None, :]
+    if not np.allclose(symmetric, symmetric.T, atol=atol, rtol=rtol):
+        raise ValueError("laplacian is not self-adjoint under the supplied mass.")
+    return 0.5 * (symmetric + symmetric.T)

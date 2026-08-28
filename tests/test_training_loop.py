@@ -25,6 +25,7 @@ from topological_drifting.train import (
     EuclideanGeometry,
     HodgeCochainGeometry,
     SpectralHodgeCochainGeometry,
+    componentwise_drifting_loss,
     compute_drift_field,
     drifting_loss,
     drifting_sample_loss,
@@ -33,6 +34,7 @@ from topological_drifting.train import (
     make_loader,
     make_residual_nn,
     train,
+    trajectory_drifting_loss,
 )
 from topological_drifting.topology import graph_laplacian
 
@@ -47,6 +49,19 @@ class BiasGenerator(eqx.Module):
 
     def __call__(self, x: Array) -> Array:
         return jnp.broadcast_to(self.bias, x.shape)
+
+
+class TrajectoryBiasGenerator(eqx.Module):
+    bias: Array
+
+    def __init__(self, bias: Array):
+        self.bias = bias
+
+    def trajectory(self, x: Array) -> tuple[Array, Array]:
+        return x + 0.5 * self.bias, x + self.bias
+
+    def __call__(self, x: Array) -> Array:
+        return self.trajectory(x)[-1]
 
 
 class ScalarWeight(eqx.Module):
@@ -130,6 +145,34 @@ def test_drifting_loss_accepts_multiple_temperatures() -> None:
     assert float(loss) > 0.0
 
 
+def test_trajectory_drifting_loss_matches_final_loss_at_zero_aux_weight() -> None:
+    model = TrajectoryBiasGenerator(
+        jnp.asarray([0.1, -0.2, 0.3], dtype=jnp.float32)
+    )
+    batch = {
+        "x0": jnp.zeros((8, 3), dtype=jnp.float32),
+        "x1": jnp.ones((8, 3), dtype=jnp.float32) * 0.25,
+    }
+    mask = jnp.ones((8,), dtype=bool)
+    kwargs = {
+        "geometry": EuclideanGeometry(),
+        "source": "x0",
+        "temp": 1.0,
+    }
+
+    final_only = drifting_loss(model, batch, mask, jr.PRNGKey(0), **kwargs)
+    trajectory = trajectory_drifting_loss(
+        model,
+        batch,
+        mask,
+        jr.PRNGKey(0),
+        intermediate_weight=0.0,
+        **kwargs,
+    )
+
+    assert np.allclose(trajectory, final_only)
+
+
 def test_drifting_loss_uses_analytic_source_sampler() -> None:
     target = jnp.full((4, 3), 0.25, dtype=jnp.float32)
 
@@ -183,10 +226,52 @@ def test_raw_euclidean_drifting_loss_is_feature_mse() -> None:
     gen = jr.normal(jr.PRNGKey(2), (8, 6))
     pos = jr.normal(jr.PRNGKey(3), (8, 6))
     geometry = EuclideanGeometry()
-    field = compute_drift_field(gen, pos, gen, geometry, temp=0.5)
+    field = compute_drift_field(
+        gen, pos, gen, geometry, temp=0.5, exclude_self=True
+    )
     loss = drifting_sample_loss(gen, pos, geometry, temp=0.5)
 
     assert np.allclose(loss, jnp.mean(jnp.square(field), axis=1), atol=1e-6)
+
+
+def test_componentwise_drifting_loss_averages_independent_component_losses() -> None:
+    model = IdentityGenerator()
+    x0 = jr.normal(jr.PRNGKey(0), (6, 5))
+    x1 = jr.normal(jr.PRNGKey(1), (6, 5))
+    mask = jnp.asarray([True, True, True, True, False, False])
+    geometries = (
+        SpectralHodgeCochainGeometry(jnp.asarray([0.1, 0.2])),
+        SpectralHodgeCochainGeometry(jnp.asarray([0.3, 0.4, 0.5])),
+    )
+    kwargs = {
+        "mask": mask,
+        "temp": 0.5,
+        "normalize_distances": True,
+        "kernel_normalization": "xy",
+        "normalize_drift": True,
+    }
+    expected_per_sample = 0.5 * (
+        drifting_sample_loss(x0[:, :2], x1[:, :2], geometries[0], **kwargs)
+        + drifting_sample_loss(x0[:, 2:], x1[:, 2:], geometries[1], **kwargs)
+    )
+    weight = mask.astype(expected_per_sample.dtype)
+    expected = jnp.sum(expected_per_sample * weight) / jnp.sum(weight)
+
+    actual = componentwise_drifting_loss(
+        model,
+        {"x0": x0, "x1": x1},
+        mask,
+        jr.PRNGKey(2),
+        geometries=geometries,
+        component_sizes=(2, 3),
+        source="x0",
+        temp=0.5,
+        normalize_distances=True,
+        kernel_normalization="xy",
+        normalize_drift=True,
+    )
+
+    assert np.allclose(actual, expected, atol=1e-6)
 
 
 def test_hodge_geometry_matches_euclidean_when_unweighted() -> None:

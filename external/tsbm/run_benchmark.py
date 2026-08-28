@@ -36,7 +36,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--iterations", type=int, default=2000)
-    parser.add_argument("--evaluation-samples", type=int, default=100)
+    parser.add_argument(
+        "--evaluation-samples",
+        type=int,
+        help="Endpoint sample count (default: the full held-out brain split).",
+    )
     parser.add_argument("--inference-batch-size", type=int, default=512)
     parser.add_argument("--inference-warmup", type=int, default=1)
     parser.add_argument("--inference-repeats", type=int, default=5)
@@ -120,7 +124,14 @@ def latency_summary(samples: list[float]) -> dict[str, float]:
 
 def endpoint_metrics(pred: torch.Tensor, target: torch.Tensor) -> dict[str, float]:
     w1 = SamplesLoss(loss="sinkhorn", p=1, blur=0.05)(pred, target)
-    w2 = SamplesLoss(loss="sinkhorn", p=2, blur=0.05)(pred, target).sqrt()
+    w2_value = SamplesLoss(
+        loss="sinkhorn", p=2, blur=0.05, scaling=0.9
+    )(pred.double(), target.double())
+    if float(w2_value.item()) < -1e-10:
+        raise FloatingPointError(
+            f"converged p=2 Sinkhorn divergence is negative: {w2_value.item()}"
+        )
+    w2 = w2_value.clamp_min(0.0).sqrt()
     return {"W1": w1.item(), "sqrt_W2": w2.item()}
 
 
@@ -132,7 +143,7 @@ def main() -> None:
         raise RuntimeError("CUDA is unavailable.")
     if (
         args.iterations <= 0
-        or args.evaluation_samples <= 0
+        or (args.evaluation_samples is not None and args.evaluation_samples <= 0)
         or args.inference_batch_size <= 0
         or args.inference_repeats <= 0
     ):
@@ -215,8 +226,15 @@ def main() -> None:
             "excludes_interstage_evaluation": True,
         }
 
-        runner.p.batch_size = args.evaluation_samples
-        runner.q.batch_size = args.evaluation_samples
+        evaluation_samples = (
+            len(runner.q.gs0_test)
+            if args.evaluation_samples is None
+            else args.evaluation_samples
+        )
+        if evaluation_samples > len(runner.p.gs1_test):
+            raise ValueError("evaluation samples exceed the held-out brain split")
+        runner.p.batch_size = evaluation_samples
+        runner.q.batch_size = evaluation_samples
         runner.z_f.eval()
         runner.z_b.eval()
         synchronize(device)
@@ -229,19 +247,19 @@ def main() -> None:
             forward_xs, _, _ = runner.dyn.sample_traj(
                 runner.ts, runner.z_f, save_traj=True, if_seed=True
             )
-            backward_xs, _, _ = runner.dyn.sample_traj(
-                runner.ts, runner.z_b, save_traj=True, if_seed=True
-            )
+            target = runner.q.sample(if_seed=True)
             metrics = endpoint_metrics(
                 forward_xs[:, -1, :],
-                backward_xs[:, -1, :],
+                target,
             )
         synchronize(device)
         result["evaluation"] = {
             "seconds": time.perf_counter() - evaluation_start,
-            "samples": args.evaluation_samples,
+            "samples": evaluation_samples,
             "direction": "forward",
-            "metric": "official_bidirectional_endpoint_sinkhorn",
+            "target": "full_held_out_empirical_target",
+            "metric": "forward_to_target_sinkhorn",
+            "p2_scaling": 0.9,
             "metrics": metrics,
         }
 

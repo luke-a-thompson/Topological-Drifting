@@ -7,6 +7,7 @@ from typing import get_args
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
+import pytest
 
 from topological_drifting.data import (
     BrainDataset,
@@ -15,7 +16,14 @@ from topological_drifting.data import (
     SingleCellDataset,
     TrafficDataset,
 )
-from topological_drifting.models import ResidualMap, ResidualNN
+from topological_drifting.models import (
+    FewStepDriftingRefiner,
+    GCNReadout,
+    HodgeDecomposedGCNReadout,
+    ResidualMap,
+    ResidualNN,
+)
+from topological_drifting.topology import symmetric_laplacian
 from topological_drifting.train.experiments import (
     EXPERIMENTS,
     ModelKind,
@@ -32,7 +40,13 @@ from topological_drifting.cli.train import build_parser as build_train_parser
 
 
 def test_registry_pairs_tasks_with_literal_model_kind() -> None:
-    assert set(get_args(ModelKind)) == {"residual_nn", "residual_map", "gcn"}
+    assert set(get_args(ModelKind)) == {
+        "residual_nn",
+        "residual_map",
+        "gcn",
+        "hodge_decomposed_gcn",
+        "few_step_refiner",
+    }
     assert {name: spec.task for name, spec in EXPERIMENTS.items()} == {
         "brain": "empirical_to_empirical",
         "earthquakes": "analytic_to_empirical",
@@ -61,6 +75,31 @@ def test_resolve_matching_experiment() -> None:
     assert loss_kwargs == {"source": "x0"}
 
 
+def test_resolve_brain_few_step_refiner() -> None:
+    dataset, model, loss_kwargs = resolve_experiment(
+        "brain",
+        key=jr.PRNGKey(0),
+        split="train",
+        model_kind="few_step_refiner",
+        few_step_steps=3,
+        few_step_kappa=0.5,
+        few_step_width_size=8,
+        few_step_depth=2,
+        few_step_control_mode="untied",
+        few_step_condition_on_base=True,
+        few_step_heat_schedule="frontloaded",
+    )
+
+    assert dataset.spectral_basis is None
+    assert isinstance(model, FewStepDriftingRefiner)
+    assert model.steps == 3
+    assert model.kappa == 0.5
+    assert model.control_mode == "untied"
+    assert model.condition_on_base
+    assert model.heat_schedule == "frontloaded"
+    assert loss_kwargs == {"source": "x0"}
+
+
 def test_brain_spectral_dataset_round_trips_to_standard_frame() -> None:
     standard = BrainDataset(split="train")
     spectral = BrainDataset(split="train", spectral=True)
@@ -70,6 +109,32 @@ def test_brain_spectral_dataset_round_trips_to_standard_frame() -> None:
 
     assert not np.allclose(standard_x0, spectral_x0)
     assert np.allclose(spectral.inverse_transform(spectral_x0), standard_x0)
+
+
+def test_traffic_weighted_spectral_dataset_round_trips_to_standard_frame() -> None:
+    standard = TrafficDataset(split="test")
+    spectral = TrafficDataset(
+        split="test",
+        spectral=True,
+        laplacian_kind="hodge_norm",
+    )
+
+    standard_x1 = np.asarray(standard.as_array_dict()["x1"][:4])
+    spectral_x1 = np.asarray(spectral.as_array_dict()["x1"][:4])
+    mass = spectral.laplacian_mass("hodge_norm")
+
+    assert np.allclose(
+        spectral.inverse_transform(spectral_x1),
+        standard_x1,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert np.allclose(
+        np.sum(np.square(spectral_x1), axis=1),
+        np.sum(np.square(standard_x1) * mass, axis=1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_split_seed_controls_reproducible_partitions() -> None:
@@ -108,6 +173,76 @@ def test_brain_residual_nn_supports_spectral_frame() -> None:
     assert loss_kwargs == {"source": "x0"}
 
 
+def test_brain_gcn_supports_spectral_frame() -> None:
+    dataset, model, loss_kwargs = resolve_experiment(
+        "brain",
+        key=jr.PRNGKey(0),
+        split="train",
+        spectral=True,
+        model_kind="gcn",
+        width_size=4,
+        depth=1,
+    )
+
+    shape = next(iter(dataset.sample_shape.values()))
+    assert isinstance(model, GCNReadout)
+    assert model(jnp.zeros(shape, dtype=jnp.float32)).shape == shape
+    assert loss_kwargs == {"source": "x0"}
+
+
+def test_ocean_hodge_decomposed_gcn_uses_released_components() -> None:
+    dataset, model, loss_kwargs = resolve_experiment(
+        "ocean",
+        key=jr.PRNGKey(0),
+        split="train",
+        model_kind="hodge_decomposed_gcn",
+        width_size=16,
+        depth=1,
+    )
+
+    assert isinstance(model, HodgeDecomposedGCNReadout)
+    assert model.component_sizes == (94, 406)
+    assert model(jnp.zeros(500, dtype=jnp.float32)).shape == (500,)
+    assert dataset.spectral_eigenvalues is not None
+    assert loss_kwargs["source"] is None
+    assert callable(loss_kwargs["sampler"])
+
+
+def test_hodge_decomposed_gcn_rejects_dataset_without_component_basis() -> None:
+    with pytest.raises(ValueError, match="requires the released ocean"):
+        resolve_experiment(
+            "brain",
+            key=jr.PRNGKey(0),
+            split="train",
+            model_kind="hodge_decomposed_gcn",
+            width_size=4,
+            depth=1,
+        )
+
+
+@pytest.mark.parametrize("name", ("brain", "earthquakes"))
+def test_full_rank_gcn_defaults_to_spatial_graph_frame(name: str) -> None:
+    dataset, model, loss_kwargs = resolve_experiment(
+        name,
+        key=jr.PRNGKey(0),
+        split="train",
+        model_kind="gcn",
+        width_size=4,
+        depth=1,
+    )
+
+    shape = next(iter(dataset.sample_shape.values()))
+    assert isinstance(model, GCNReadout)
+    assert dataset.spectral_basis is None
+    assert model.graph.layers[0].propagation.ndim == 2
+    assert model(jnp.zeros(shape, dtype=jnp.float32)).shape == shape
+    if name == "brain":
+        assert loss_kwargs == {"source": "x0"}
+    else:
+        assert loss_kwargs["source"] is None
+        assert callable(loss_kwargs["sampler"])
+
+
 def test_resolve_residual_map_override() -> None:
     dataset, model, loss_kwargs = resolve_experiment(
         "brain", key=jr.PRNGKey(0), split="train", model_kind="residual_map"
@@ -127,8 +262,11 @@ def test_train_cli_accepts_all_registered_experiments() -> None:
         assert args.experiment == name
         assert args.geometry == "hodge"
         assert args.lr == 5e-4
-        assert args.metric_samples == 512
-        assert args.metric_repeats == 16
+        assert args.gcn_residual_scale == 0.1
+        assert args.metric_samples is None
+        assert args.metric_repeats is None
+        assert args.metric_p2_scaling == 0.9
+        assert args.metric_device == "auto"
         assert args.temps == (0.02, 0.05, 0.2)
         assert args.kernel_normalization == "xy"
         assert args.normalize_distances
@@ -167,6 +305,22 @@ def test_make_experiment_geometry_supports_euclidean_fallback() -> None:
     geometry = make_experiment_geometry("brain", dataset, kind="euclidean")
 
     assert isinstance(geometry, EuclideanGeometry)
+
+
+def test_traffic_ambient_geometry_uses_normalized_hodge_mass() -> None:
+    dataset = TrafficDataset(split="train", spectral=False)
+    geometry = make_experiment_geometry("traffic", dataset)
+    laplacian = dataset.laplacian("hodge_norm")
+    mass = dataset.laplacian_mass("hodge_norm")
+    expected_metric = np.diag(mass) + 0.1 * mass[:, None] * laplacian
+
+    assert isinstance(geometry, HodgeCochainGeometry)
+    assert np.allclose(geometry.cell_metric, expected_metric, atol=1e-6)
+    assert np.allclose(
+        mass[:, None] * np.asarray(geometry.smoother),
+        np.asarray(geometry.smoother).T * mass[None, :],
+        atol=1e-6,
+    )
 
 
 def test_paper_frame_is_default_for_every_registered_experiment() -> None:
@@ -228,5 +382,7 @@ def test_traffic_paper_frame_uses_shipped_normalized_hodge_operator() -> None:
         "traffic", key=jr.PRNGKey(0), split="test", width_size=4, depth=1
     )
     laplacian = TrafficDataset().laplacian("hodge_norm")
-    expected = np.linalg.eigvalsh(0.5 * (laplacian + laplacian.T))
+    mass = TrafficDataset().laplacian_mass("hodge_norm")
+    expected = np.linalg.eigvalsh(symmetric_laplacian(laplacian, mass))
+    expected = np.maximum(expected, 0.0)
     assert np.allclose(dataset.spectral_eigenvalues, expected, atol=1e-6)

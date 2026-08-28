@@ -72,16 +72,86 @@ def test_native_cli_defaults_to_every_registered_experiment(tmp_path: Path) -> N
     parser = build_experiment_parser()
     args = parser.parse_args(["--num-seeds", "2"])
     assert tuple(args.experiments) == tuple(EXPERIMENTS)
+    assert tuple(args.methods) == (
+        "topological_drifting",
+        "euclidean_drifting",
+    )
 
-    command = build_experiment_command(
+    topological = build_experiment_command(
+        method="topological_drifting",
         experiment="brain",
         seed=3,
         record=tmp_path / "seed-3.json",
         args=args,
     )
-    assert command[2:4] == ["topological_drifting.cli.train", "brain"]
-    assert command[command.index("--seed") + 1] == "3"
-    assert "--benchmark-json" in command
+    euclidean = build_experiment_command(
+        method="euclidean_drifting",
+        experiment="brain",
+        seed=3,
+        record=tmp_path / "seed-3.json",
+        args=args,
+    )
+    assert topological[2:4] == ["topological_drifting.cli.train", "brain"]
+    assert topological[topological.index("--geometry") + 1] == "hodge"
+    assert euclidean[euclidean.index("--geometry") + 1] == "euclidean"
+    assert topological[topological.index("--seed") + 1] == "3"
+    assert "--benchmark-json" in topological
+    assert "--checkpoint-path" in topological
+    assert topological[topological.index("--metric-p2-scaling") + 1] == "0.9"
+    assert topological[topological.index("--metric-device") + 1] == "auto"
+    assert "--metric-samples" not in topological
+    assert "--metric-repeats" not in topological
+
+
+def test_native_cli_collects_gcn_hodge_architecture_ablation(
+    tmp_path: Path,
+) -> None:
+    parser = build_experiment_parser()
+    args = parser.parse_args(
+        [
+            "--num-seeds",
+            "10",
+            "--methods",
+            "topological_drifting",
+            "--experiments",
+            "brain",
+            "--model-kind",
+            "gcn",
+            "--width-size",
+            "512",
+            "--depth",
+            "4",
+            "--no-spectral",
+            "--gcn-residual-scale",
+            "0.1",
+            "--metric-alpha",
+            "1.0",
+            "--smooth-tau",
+            "1.5",
+            "--componentwise-hodge-loss",
+        ]
+    )
+    command = build_experiment_command(
+        method="topological_drifting",
+        experiment="brain",
+        seed=3,
+        record=tmp_path / "seed-3.json",
+        args=args,
+    )
+
+    assert command[command.index("--geometry") + 1] == "hodge"
+    assert command[command.index("--model-kind") + 1] == "gcn"
+    assert command[command.index("--width-size") + 1] == "512"
+    assert command[command.index("--depth") + 1] == "4"
+    assert "--no-spectral" in command
+    assert command[command.index("--gcn-residual-scale") + 1] == "0.1"
+    assert command[command.index("--metric-alpha") + 1] == "1.0"
+    assert command[command.index("--smooth-tau") + 1] == "1.5"
+    assert "--componentwise-hodge-loss" in command
+    assert command[command.index("--metric-p2-scaling") + 1] == "0.9"
+    assert "--metric-samples" not in command
+    assert "--metric-repeats" not in command
+    assert "--checkpoint-path" in command
 
 
 def test_baseline_cli_uses_pinned_environments_and_official_configs(

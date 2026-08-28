@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
+from geomloss import SamplesLoss
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
@@ -26,6 +28,104 @@ import topofm.training as official_training  # noqa: E402
 
 
 OUTPUT_ENV = "TFM_BENCHMARK_OUTPUT"
+
+
+def infer_self_adjoint_mass(operator: np.ndarray) -> np.ndarray:
+    """Recover positive diagonal M satisfying M L = L.T M."""
+
+    operator = np.asarray(operator, dtype=np.float64)
+    support = np.abs(operator) > 1e-12
+    np.fill_diagonal(support, False)
+    if not np.array_equal(support, support.T):
+        raise ValueError("traffic operator has asymmetric off-diagonal support")
+
+    log_mass = np.full(operator.shape[0], np.nan)
+    for root in range(operator.shape[0]):
+        if np.isfinite(log_mass[root]):
+            continue
+        log_mass[root] = 0.0
+        component = [root]
+        stack = [root]
+        while stack:
+            row = stack.pop()
+            for column in np.flatnonzero(support[row]):
+                forward = operator[row, column]
+                reverse = operator[column, row]
+                if forward * reverse <= 0.0:
+                    raise ValueError("traffic operator is not positively symmetrizable")
+                candidate = (
+                    log_mass[row]
+                    + np.log(abs(forward))
+                    - np.log(abs(reverse))
+                )
+                if not np.isfinite(log_mass[column]):
+                    log_mass[column] = candidate
+                    component.append(int(column))
+                    stack.append(int(column))
+                elif not np.isclose(
+                    log_mass[column], candidate, atol=1e-12, rtol=1e-9
+                ):
+                    raise ValueError("traffic operator violates detailed balance")
+        indices = np.asarray(component)
+        log_mass[indices] -= np.max(log_mass[indices])
+
+    mass = np.exp(log_mass)
+    weighted = mass[:, None] * operator
+    if not np.allclose(weighted, weighted.T, atol=1e-12, rtol=1e-9):
+        raise ValueError("inferred traffic mass is not self-adjoint")
+    return mass
+
+
+class MassSpectralFrame:
+    """Mass-orthonormal spectral frame for a diagonally self-adjoint operator."""
+
+    def __init__(self, operator: torch.Tensor) -> None:
+        array = operator.detach().cpu().numpy()
+        mass = infer_self_adjoint_mass(array)
+        sqrt_mass_np = np.sqrt(mass)
+        symmetric_np = (
+            sqrt_mass_np[:, None] * array / sqrt_mass_np[None, :]
+        )
+        symmetric_np = 0.5 * (symmetric_np + symmetric_np.T)
+        symmetric = torch.as_tensor(
+            symmetric_np, dtype=operator.dtype, device=operator.device
+        )
+        eigenvalues, eigenvectors = torch.linalg.eigh(symmetric)
+        tolerance = 1e-10 * max(1.0, float(eigenvalues.abs().max().item()))
+        if float(eigenvalues.min().item()) < -tolerance:
+            raise ValueError("mass-symmetrized traffic operator is not PSD")
+        self._eigenvalues = eigenvalues.clamp_min(0.0)
+        self._eigenvectors = eigenvectors
+        sqrt_mass = torch.as_tensor(
+            sqrt_mass_np, dtype=operator.dtype, device=operator.device
+        )
+        self._analysis = eigenvectors.mT * sqrt_mass[None, :]
+        self._synthesis = eigenvectors / sqrt_mass[:, None]
+
+    @staticmethod
+    def _apply(
+        matrix: torch.Tensor, *args: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        results = tuple(torch.einsum("ij,...j->...i", matrix, x) for x in args)
+        return results[0] if len(results) == 1 else results
+
+    def transform(
+        self, *args: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return self._apply(self._analysis, *args)
+
+    def inverse_transform(
+        self, *args: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return self._apply(self._synthesis, *args)
+
+    @property
+    def eigenvalues(self) -> torch.Tensor:
+        return self._eigenvalues
+
+    @property
+    def eigenvectors(self) -> torch.Tensor:
+        return self._eigenvectors
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -96,6 +196,29 @@ def normalized_metrics(metrics: dict[str, Any]) -> dict[str, float]:
     return normalized
 
 
+def converged_wasserstein_distance(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    *,
+    p: int = 1,
+    blur: float = 0.05,
+) -> torch.Tensor:
+    """Keep released W1, but use an accuracy-oriented p=2 Sinkhorn descent."""
+
+    if p == 1:
+        return SamplesLoss(loss="sinkhorn", p=1, blur=blur)(x0, x1)
+    if p == 2:
+        value = SamplesLoss(
+            loss="sinkhorn", p=2, blur=blur, scaling=0.9
+        )(x0, x1)
+        if float(value.item()) < -1e-10:
+            raise FloatingPointError(
+                f"converged p=2 Sinkhorn divergence is negative: {value.item()}"
+            )
+        return value.clamp_min(0.0).sqrt()
+    raise ValueError("Only p=1 or p=2 supported.")
+
+
 def main() -> None:
     args, hydra_overrides = parse_args()
     output = args.output.expanduser().resolve()
@@ -111,10 +234,31 @@ def main() -> None:
     }
 
     original_build_model = official._build_model
+    original_build_frame = official._build_frame
     original_fit = official._fit
     original_evaluate = official._evaluate
     original_validation_evaluate = official_training.evaluate
+    original_wasserstein_distance = official_training.wasserstein_distance
     validation_seconds = 0.0
+    result["metric_protocol"] = {
+        "loss": "sinkhorn",
+        "blur": 0.05,
+        "p1_scaling": 0.5,
+        "p2_scaling": 0.9,
+        "dtype": "float64",
+    }
+
+    def build_frame(cfg: Any, dim: int | None = None) -> Any:
+        if cfg.frame.name == "spectral" and cfg.data.name == "traffic":
+            frame = MassSpectralFrame(official._build_laplacian(cfg))
+            result["operator_protocol"] = {
+                "laplacian": "shipped_hodge_norm",
+                "frame": "mass_orthonormal",
+                "self_adjoint_form": "M^(1/2) L M^(-1/2)",
+            }
+            print("✅ Mass-orthonormal Traffic SpectralFrame created")
+            return frame
+        return original_build_frame(cfg, dim=dim)
 
     def measured_validation_evaluate(*args: Any, **kwargs: Any) -> Any:
         nonlocal validation_seconds
@@ -225,9 +369,11 @@ def main() -> None:
         return metrics
 
     official._build_model = measured_build_model
+    official._build_frame = build_frame
     official._fit = measured_fit
     official._evaluate = measured_evaluate
     official_training.evaluate = measured_validation_evaluate
+    official_training.wasserstein_distance = converged_wasserstein_distance
 
     old_cwd = Path.cwd()
     try:
@@ -243,6 +389,8 @@ def main() -> None:
         result["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
+        official._build_frame = original_build_frame
+        official_training.wasserstein_distance = original_wasserstein_distance
         official_training.evaluate = original_validation_evaluate
         os.chdir(old_cwd)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

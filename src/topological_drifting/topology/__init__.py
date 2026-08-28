@@ -5,6 +5,8 @@ from topological_drifting.topology.laplacians import (
     adjacency_from_comb_unnorm,
     graph_laplacian,
     hodge_laplacian,
+    infer_self_adjoint_mass,
+    symmetric_laplacian,
 )
 
 __all__ = [
@@ -12,4 +14,6 @@ __all__ = [
     "adjacency_from_comb_unnorm",
     "graph_laplacian",
     "hodge_laplacian",
+    "infer_self_adjoint_mass",
+    "symmetric_laplacian",
 ]

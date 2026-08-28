@@ -1,0 +1,267 @@
+\documentclass[mlabstract,onecolumn]{jmlr}
+
+\usepackage{draftwatermark}
+\SetWatermarkHorCenter{300px}
+\SetWatermarkVerCenter{70px}
+\SetWatermarkText{\test}
+\SetWatermarkScale{1}
+\SetWatermarkAngle{0}
+\usepackage{booktabs}
+\usepackage{float}
+\hypersetup{hypertexnames=false}
+
+\jmlrvolume{}
+\firstpageno{1}
+\jmlryear{2026}
+\jmlrworkshop{Symmetry and Geometry in Neural Representations}
+
+\DeclareMathOperator{\StopGrad}{StopGrad}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\calL}{\mathcal{L}}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+
+\title[Euclidean Drifting Models]{Euclidean Drifting Is a Strong Topological Baseline}
+\author[Thompson et al.]{\Name{Luke Thompson}, \Name{Xiaoyu Li}, \Name{Dai Shi}, \Name{Andi Han}, and \Name{Junbin Gao}}
+
+\begin{document}
+
+\raggedbottom
+
+\maketitle
+
+\begin{abstract}
+Topological structure is routinely added to generative models for scientific data, but its value depends on what a strong Euclidean learner already captures. We use Drifting Models to isolate topology in the objective and predictor and to break graph--signal alignment. A model trained with the Euclidean objective outperforms a locally rerun topological flow baseline on brain data, yet Hodge--Sobolev geometry brings no improvement across five structured benchmarks. On earthquakes, graph convolution helps, but its gain survives graph permutation, identifying the predictor architecture rather than graph alignment as the source. Euclidean Drifting is therefore a strong topological baseline: neither Hodge geometry nor correct graph alignment provides additional benefit. Claims of topological learning should demonstrate an advantage over Euclidean and graph-permuted controls.
+\end{abstract}
+
+\begin{keywords}
+topological deep learning, generative modeling, drifting models, graph neural networks, negative results
+\end{keywords}
+
+\section{Introduction}
+\label{sec:introduction}
+
+Scientific observations often live on a structured domain: fMRI values on brain regions, seismic intensity on a spatial graph, or currents on oriented edges. The Hodge Laplacian $L$ supplies canonical frequencies and heat dynamics for such cochains \citep{schaub2021higher}. Topological Schr\"odinger bridge matching (TSBM) and topological flow matching (TFM) add the autonomous drift $-\kappa L X_t$ to a continuous-time reference process, changing both the learned paths and the trajectories integrated at inference \citep{yang2025topological,wyrwal2026topological}. Their success suggests that a structured generative objective should itself be topological.
+
+Drifting Models let us test this premise through controlled changes: we alter the geometry used by the loss, the operator used by the predictor, or the graph--signal alignment while holding the remaining procedure fixed. They also provide a strong Euclidean baseline. A GCN trained with the Euclidean loss generates samples with one network evaluation \citep{deng2026drifting} and surpasses our rerun of independent TFM (I-TFM) on brain data. Across five benchmarks, Hodge--Sobolev geometry yields no statistically resolved improvement, and the earthquake gain survives graph permutation.
+
+\paragraph{Contributions.} Geometric deep learning uses domain structure to motivate architectures \citep{bronstein2021geometric}. We make three contributions:
+\begin{enumerate}
+\item A Drifting model trained with the Euclidean loss beats our rerun of I-TFM on brain data while requiring one network evaluation at inference.
+\item We write the Hodge loss explicitly and prove that, once the affinities are fixed, it rescales every Hodge eigenmode by a positive factor. Seven matched comparisons show no gain from this change.
+\item By disabling the graph correction and permuting graph vertices, we show that the earthquake gain comes from the GCN architecture rather than the intended graph--signal alignment.
+\end{enumerate}
+
+\section{Separating topology in the loss and predictor}
+\label{sec:method}
+
+Let $x\in\R^d$ be a fixed-rank cochain on a finite graph or simplicial complex $K$, with Hodge Laplacian $L\succeq0$. A generator $f_\theta$ transports a source law $\mu_0$ to $q=q_\theta=(f_\theta)_\#\mu_0$, aiming to match a target law $p$. Euclidean Drifting forms the population field
+\begin{equation}
+V_E(z)=\E_{y\sim p}\!\left[a_{p,q}(z,y)(y-z)\right]-\E_{y\sim q}\!\left[b_{p,q}(z,y)(y-z)\right],
+\label{eq:euclidean-field}
+\end{equation}
+where $a_{p,q}$ and $b_{p,q}$ are balanced affinities built from normalized radial kernels. Training regresses toward a target at which gradients are stopped,
+\begin{equation}
+\calL_E(\theta)=\E_{\epsilon\sim\mu_0}\norm{f_\theta(\epsilon)-\StopGrad\!\left(f_\theta(\epsilon)+V_E(f_\theta(\epsilon))\right)}_2^2.
+\label{eq:drifting-loss}
+\end{equation}
+Swapping $p$ and $q$ reverses the field, $V_{p,q}=-V_{q,p}$; at $p=q$, this gives $V_{p,p}=0$. The finite-batch normalization follows \citet{deng2026drifting} and is specified in \appendixref{app:protocol}.
+
+\paragraph{Topology in the loss.} For $u\in\R^d$, define
+\begin{equation}
+G=I+\alpha L,\qquad \norm{u}_G^2=u^\top Gu,\qquad d_G(x,y)=\norm{x-y}_G,\qquad S=\exp(-\tau L).
+\label{eq:hodge-geometry}
+\end{equation}
+Since $\norm{u}_G^2=\norm{u}_2^2+\alpha u^\top Lu$, the $G$ norm penalizes components with large Hodge eigenvalues; we therefore call it the Hodge--Sobolev norm. By contrast, $S$ multiplies a $\lambda$-eigencomponent by $\exp(-\tau\lambda)$.
+
+Let $a^G_{p,q}$ and $b^G_{p,q}$ be the affinities from \equationref{eq:euclidean-field}, now computed with $d_G$. The Hodge field applies $S$ to each displacement, and its regression loss uses the $G$ norm:
+\begin{equation}
+\begin{aligned}
+V_H(z)&=\E_{y\sim p}\!\left[a^G_{p,q}(z,y)S(y-z)\right]-\E_{y\sim q}\!\left[b^G_{p,q}(z,y)S(y-z)\right],\\
+\calL_H(\theta)&=\E_{\epsilon\sim\mu_0}\norm{f_\theta(\epsilon)-\StopGrad\!\left(f_\theta(\epsilon)+V_H(f_\theta(\epsilon))\right)}_G^2.
+\end{aligned}
+\label{eq:hodge-loss}
+\end{equation}
+Thus $d_G$ determines the affinities, $S$ smooths the displacements, and $G$ measures the regression error; we use $\alpha=0.1$ and $\tau=0.5$. We represent single-cell data in the 256 eigenvectors supplied by its benchmark and ocean data in the supplied 94 gradient and 406 curl eigenvectors. When $p=q$, the positive and negative expectations in \equationref{eq:hodge-loss} coincide and cancel, giving $V_H=0$.
+
+The full fields can differ because $d_G$ changes their affinities. To isolate the effects of $S$ and $G$, fix every pair's affinity weight across both fields. Proposition~\ref{prop:preconditioner} then quantifies the change in each eigenmode of $L$.
+
+\begin{proposition}[When affinities are fixed]
+\label{prop:preconditioner}
+Suppose $V_E$ and $V_H$ use the same fixed affinities and scalar normalizers. Then $V_H=SV_E$. For $z=f_\theta(\epsilon)$, the gradient with respect to $z$ of the corresponding term in $\calL_H$ is $-2GSV_E(z)$. Both $G=I+\alpha L$ and $S=\exp(-\tau L)$ are functions of $L$, so they share its eigenvectors. Thus, if $Lu=\lambda u$, the Hodge update along $u$ equals the Euclidean update multiplied by
+\begin{equation}
+h(\lambda)=(1+\alpha\lambda)\exp(-\tau\lambda)>0.
+\label{eq:response}
+\end{equation}
+\end{proposition}
+
+The proof is in \appendixref{app:theory}. At fixed affinities, the Hodge loss rescales each Hodge eigencomponent of the Euclidean update. Since $h(\lambda)>0$, the Hodge and Euclidean updates vanish at the same $z$. Any other difference comes from the affinities defined by $d_G$. On brain data, normalized Euclidean and Hodge distances correlate above $0.999$, and the mean cosine between their update directions is $0.995$.
+
+\paragraph{Topology in the predictor.} Topology can also enter through the predictor, independently of the geometry used in the loss. We use
+\begin{equation}
+f_\theta(x)=r_\theta(x)+\gamma g_\theta(x;L),\qquad H\longmapsto HW_0+LHW_1+b,
+\label{eq:gcn}
+\end{equation}
+where $r_\theta$ is a residual MLP, $g_\theta$ is a shallow GCN correction \citep{kipf2017semi}, and $\gamma=0.1$; the final graph layer is initialized to zero. Our controls either set $\gamma=0$, which removes the correction without changing parameter count, or replace $L$ by $P L P^\top$, which preserves spectrum and capacity but destroys node--signal alignment.
+
+Figure~\ref{fig:main-result} illustrates the two controls.
+
+\begin{figure}[H]
+\centering
+\subfigure[\textbf{How the loss reweights each Hodge mode.}]{\includegraphics[width=0.40\linewidth]{figures/loss_geometry.pdf}}\hfill
+\subfigure[\textbf{The gain survives graph permutation.}]{\includegraphics[width=0.48\linewidth]{figures/graph_control.pdf}}
+\caption{\textbf{How topology affects the loss and predictor.} (a) Small-$\lambda$ eigenvectors vary slowly across adjacent cells; large-$\lambda$ eigenvectors vary rapidly. Orange $h(\lambda)$ multiplies the Euclidean update at fixed affinities, so its decline suppresses large-$\lambda$ modes. Blue and green ticks mark the brain and earthquake spectra. (b) The correction beats graph-off on every seed; native and permuted graphs overlap.}
+\label{fig:main-result}
+\end{figure}
+
+\section{Controlled experiments}
+\label{sec:experiments}
+
+\paragraph{Protocol.} We use five TFM tasks \citep{wyrwal2026topological}. Each Hodge/Euclidean pair shares data, coordinates, initialization, minibatches, evaluation seed, and the rule used to select checkpoints. We report debiased Sinkhorn $W_1$ with blur $0.05$, the entropic smoothing scale \citep{feydy2019sinkhorn}. Full details appear in \appendixref{app:protocol}.
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Endpoints from matched runs.} Mean $\pm$ s.d. over ten seeds; $\Delta$ is Hodge minus Euclidean. Every paired 95\% interval contains zero.}
+\label{tab:geometry}
+\scriptsize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Task & Predictor & Euclidean & Hodge & $\Delta$ [95\% CI] \\
+\midrule
+Brain & MLP & $7.69\pm0.229$ & $7.64\pm0.179$ & $-0.0443$ [$-0.186,\ 0.0973$] \\
+Earthquakes & MLP & $5.75\pm0.00200$ & $5.75\pm0.00193$ & $-1.44\times10^{-4}$ [$-5.97\times10^{-4},\ 3.09\times10^{-4}$] \\
+Traffic & MLP & $1.27\pm0.0110$ & $1.27\pm0.0109$ & $\phantom{-}3.50\times10^{-4}$ [$-3.69\times10^{-5},\ 7.37\times10^{-4}$] \\
+Single cell & MLP & $0.0106\pm9.26\times10^{-4}$ & $0.0107\pm9.07\times10^{-4}$ & $\phantom{-}1.56\times10^{-4}$ [$-5.01\times10^{-4},\ 8.14\times10^{-4}$] \\
+Ocean & MLP & $1.69\pm0.0206$ & $1.69\pm0.0204$ & $-4.75\times10^{-4}$ [$-0.00118,\ 2.27\times10^{-4}$] \\
+\midrule
+Brain & GCN & $5.82\pm0.140$ & $5.85\pm0.155$ & $\phantom{-}0.0263$ [$-0.0897,\ 0.142$] \\
+Earthquakes & GCN & $5.72\pm0.00438$ & $5.73\pm0.00421$ & $\phantom{-}0.00103$ [$-2.00\times10^{-4},\ 0.00226$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Euclidean Drifting is already strong.} On brain data, the GCN trained with the Euclidean loss reaches $W_1=5.82\pm0.140$, versus $6.31\pm0.155$ for a canonical local I-TFM rerun, and samples $12.1\times$ faster for batches of $512$. This makes Drifting a strong baseline in both quality and sampling time; the matched controls determine whether topology improves or explains that strength.
+
+\paragraph{Hodge geometry adds no gain.} Against this baseline, Table~\ref{tab:geometry} contains seven controlled comparisons and no statistically resolved Hodge advantage; signs alternate across MLP tasks, and Euclidean is lower for both GCN tasks. Metrics computed after training on brain data favor Euclidean except in aggregate spectral energy. Stronger earthquake heat changes the gradient cosine from $0.979$ to $0.664$ but worsens validation $W_1$ (\appendixref{app:diagnostics}).
+
+\paragraph{The predictor gain does not require graph alignment.} The only clear improvement among the Drifting variants comes from the GCN on earthquakes. Permuted $L$ lowers $W_1$ relative to the variant with its graph correction disabled by $0.0277$ (95\% CI $[0.0245,0.0310]$), winning all ten seeds. Native and permuted graphs remain unresolved ($p=0.513$), and Hodge training adds no gain (Figure~\ref{fig:main-result}(b)). Thus the GCN supplies the improvement; neither alignment nor Hodge loss supplies a resolved additional gain.
+
+\section{Why topology adds no further gain here}
+\label{sec:discussion}
+
+The empirical hierarchy reflects a difference between path and endpoint topology. TFM's term $-\kappa LX_t$ changes each conditional bridge, regression target, and inference trajectory. Drifting has no physical-time bridge, so the same query-only term cancels between its balanced branches. Its antisymmetric Hodge extension instead filters the discrepancy, but Proposition~\ref{prop:preconditioner} shows that the filter introduces no new zero modes. Normalization further weakens the intervention: on brain data, normalized Hodge and Euclidean distances correlate above $0.999$.
+
+Comparing a GCN trained with the Hodge loss against an MLP trained with the Euclidean loss changes the objective, predictor, and graph at once. Disabling the graph branch and permuting the graph separate these effects. The result is clear: Euclidean Drifting beats rerun I-TFM on brain data; Hodge geometry adds no resolved benefit across five benchmarks; and the earthquake GCN remains effective with a permuted graph. Explicit topology therefore neither improves the objective nor explains the predictor gain.
+
+\clearpage
+\bibliography{references}
+
+\appendix
+
+\section{Experimental protocol}
+\label{app:protocol}
+
+\begin{table}[ht]
+\centering
+\caption{Task definitions. ``Active'' is the dimension used for training and evaluation.}
+\label{tab:tasks}
+\small
+\begin{tabular}{@{}lclrr@{}}
+\toprule
+Task & Cochain & Distribution map & Ambient & Active \\
+\midrule
+Brain & node & empirical $\to$ empirical & 360 & 360 \\
+Earthquakes & node & analytic $\to$ empirical & 576 & 576 \\
+Traffic & edge & analytic $\to$ empirical & 340 & 340 \\
+Single cell & node mass & empirical $\to$ empirical & 18,203 & 256 \\
+Ocean & edge & analytic $\to$ analytic & 19,023 & 500 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Shared training and evaluation}
+
+Each Hodge/Euclidean pair uses the same data split, active coordinates, initialization, optimizer, minibatches, rule for selecting checkpoints, and random seed for evaluation. The canonical predictor is a residual MLP with SwiGLU activations. We train it for $20$ epochs with AdamW at learning rate $5\times10^{-4}$ and weight decay $10^{-4}$. The drift uses temperatures $\{0.02,0.05,0.2\}$. We normalize distances, normalize affinities along both rows and columns, exclude self-interactions, and divide each field by its RMS before summing across temperatures. For Hodge geometry, we set $\alpha=0.1$ and $\tau=0.5$.
+
+We select the checkpoint with the smallest validation $W_1$, except on single cell, where we use the value of $\sqrt{W_2}$ at day $4$ prescribed by the released protocol. We report the debiased Sinkhorn divergence computed with GeomLoss at $p=1$ and blur $0.05$, its entropic smoothing scale; this quantity is not the exact optimal transport cost. We compute confidence intervals and $p$-values from the paired differences across the ten matched seeds using a two-sided $t$ test.
+
+\subsection{Brain fMRI}
+
+The brain experiment transports between empirical laws on $360$ brain regions, using $1{,}190$ paired signals split into $857$ training, $95$ validation, and $238$ test examples. The MLP and GCN have width $512$ and depth $4$; the MLP uses batches of $32$ and gradient clipping at norm $1$, while the GCN is trained for $100$ epochs, has $2.13$ million parameters, and has a final layer initialized to zero. We evaluate on the complete held-out target and compare with the official I-TFM configuration using the same endpoint estimator and GPU; inference uses batches of $512$.
+
+\subsection{Earthquakes}
+
+The earthquake experiment transports a coordinatewise Gaussian law to the empirical law of $28$ yearly fields in $\R^{576}$; we fit the Gaussian to these fields and, following the released benchmark, reuse them for training, validation, and testing. The MLP and GCN have width $256$ and depth $3$ and are trained for $20$ epochs with batches of $28$; the GCN has $708{,}000$ parameters and a final layer initialized to zero. The controls either set $\gamma=0$ or replace $L$ by $P_sLP_s^\top$, where the permutation uses seed $10{,}000+s$ and preserves the spectrum.
+
+\subsection{Traffic}
+
+The traffic experiment transports a coordinatewise Gaussian fitted to the training targets toward an empirical law of edge flows in $\R^{340}$. The $16{,}992$ observations are split into $12{,}235$ training, $1{,}359$ validation, and $3{,}398$ test examples; before eigendecomposition, we express the normalized Hodge operator in coordinates where it is self-adjoint. The MLP has width $256$ and depth $3$, uses batches of $512$, and is evaluated on the complete held-out target.
+
+\subsection{Single cell}
+
+The single-cell experiment transports one mass vector to another over $18{,}203$ cells, with both represented in the $256$ released eigenmodes. The MLP has width $256$ and depth $3$, uses batches of one, and has an output layer initialized at scale $0.03$. We use the released PHATE construction and report $W_1$ at day $4$.
+
+\subsection{Ocean}
+
+The ocean experiment transports between analytic Gaussian laws on flows over a complex with $19{,}023$ edges, represented by the released $94$ gradient modes and $406$ curl modes. The MLP has width $256$ and depth $3$ and uses batches of $512$; each seed uses $25{,}600$ target samples for training and independent samples for validation and testing. Endpoint evaluation uses fresh sets of $512$ source and $512$ target samples.
+
+\section{Equilibrium and cancellation details}
+\label{app:theory}
+
+\paragraph{Proof of Proposition~\ref{prop:preconditioner}.} Linearity of $S$ lets it pass through both weighted displacement sums in \equationref{eq:euclidean-field}, giving $V_H=SV_E$. With the target stopped, differentiating $\norm{z-\StopGrad(z+V_H)}_G^2$ with respect to $z$ gives $-2GV_H$. Finally, $G$ and $S$ are commuting functions of $L$, so their product has eigenvalue \equationref{eq:response}. This eigenvalue is positive because $\alpha\geq0$, $\lambda\geq0$, and $\tau$ is finite.
+
+For either geometry, exchanging the positive and negative laws exchanges their affinities and displacement sums. Normalizing the distances is symmetric in the two branches, and dividing each field by its RMS is unchanged when the field changes sign. Hence every normalized temperature field satisfies $V_{p,q}^{(t)}=-V_{q,p}^{(t)}$, as does their sum. Taking $p=q$ yields $V_{p,p}=-V_{p,p}$ and therefore $V_{p,p}=0$. This is a population statement; independently drawn finite minibatches need not give an exactly zero estimate.
+
+At finite $\tau$, every active eigenvalue of $S$ is $\exp(-\tau\lambda)>0$, so heat smoothing is invertible in the active subspace. For single cell and ocean, the active space is a proper subspace because only the released modes are modeled. Proposition~\ref{prop:preconditioner} concerns that full active space and does not claim recovery of omitted components.
+
+To see why a naive autonomous drift cancels, suppose each positive displacement receives an additional query-only vector $c(z)$ and the negative displacement receives the same vector. Balanced affinities satisfy $\sum_j a_j=\sum_j b_j$, so the net addition is $(\sum_j a_j-\sum_j b_j)c(z)=0$. A path method can add $-\kappa LX_t$ to its dynamics directly; an antisymmetric endpoint field must use a discrepancy-dependent construction if that term is to survive.
+
+\section{Additional diagnostics}
+\label{app:diagnostics}
+
+\begin{table}[ht]
+\centering
+\caption{Topology-sensitive metrics evaluated after training on the ten matched checkpoints for brain GCNs trained for $100$ epochs. Lower is better.}
+\label{tab:topology-metrics}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Metric & Euclidean & Hodge & Hodge $-$ Euclidean \\
+\midrule
+Ambient $W_1$ & 5.82 & 5.85 & 0.0263 \\
+Hodge--Sobolev $W_1$ & 5.98 & 6.00 & 0.0289 \\
+Heat-lowpass $W_1$ & 5.10 & 5.12 & 0.0136 \\
+Dirichlet $W_1$ & 3.98 & 4.03 & 0.0477 \\
+Relative $\ell_1$ error of mean spectral energy & 0.585 & 0.566 & $-0.0194$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Hodge training improves the relative error in aggregate spectral energy and the error in the lowest band, but it worsens the remaining four bands and every distributional metric in Table~\ref{tab:topology-metrics}. The diagnostics were specified after inspecting the ambient result and are interpretive rather than confirmatory.
+
+On development seeds not used elsewhere for earthquakes, full Hodge geometry at $(\alpha,\tau)=(0.1,0.5)$ gives mean $W_1=5.73$ on the validation data; increasing the smoothing to the scale used by TFM, $(0.1,2)$, gives $5.74$, while using only heat geometry, $(0,0.5)$, gives $5.73$. With the canonical parameters, the mean cosine between Hodge and Euclidean gradients over samples is $0.979$. Increasing $\tau$ to $2$ lowers this cosine to $0.664$ but degrades validation quality. Greater heat smoothing therefore changes the update direction without improving validation quality.
+
+On two fresh seeds for the brain experiment, each trained for $100$ epochs, both geometries perform worse when each drift field is not divided by its RMS. With this normalization, Hodge and Euclidean obtain means $5.77$ and $5.79$; without it they obtain $5.85$ and $5.89$. This suggests that the normalization is useful in its own right, even though it removes much of the global difference in scale between the geometries.
+
+\section{Reproducibility and scope}
+\label{app:reproducibility}
+
+\subsection{Software packages}
+\label{app:software}
+
+Native models are implemented and trained in Python~3.13.9 with \href{https://github.com/jax-ml/jax}{JAX}~0.10.0~\citep{jax2018github}, \href{https://github.com/patrick-kidger/equinox}{Equinox}~0.13.8~\citep{kidger2021equinox}, and \href{https://github.com/google-deepmind/optax}{Optax}~0.2.8~\citep{deepmind2020jax}. We load data with \href{https://github.com/smorad/cyreal}{Cyreal}~0.2.1. We compute endpoint metrics with \href{https://github.com/jeanfeydy/geomloss}{GeomLoss}~0.3.1~\citep{feydy2019sinkhorn}, running on \href{https://github.com/pytorch/pytorch}{PyTorch}~2.12.1~\citep{paszke2019pytorch}.
+
+\subsection{Artifacts}
+
+Each result uses ten runs; their checkpoints, JSON records, commands, and source revisions are retained.
+
+\subsection{Hardware}
+
+Experiments ran on an AMD Ryzen 9950X3D CPU, 64~GB of 4000~MHz RAM, and an NVIDIA RTX 5080 GPU with 16~GB of video memory.
+
+\subsection{Scope}
+
+We consider real-valued cochains on fixed domains, not transfer across graphs or changes in topology.
+
+\end{document}

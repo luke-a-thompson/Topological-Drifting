@@ -11,6 +11,8 @@ import jax.random as jr
 import numpy as np
 from jax import Array
 
+from topological_drifting.models.mlp import ResidualNN
+
 
 def _as_static_array(value: Array) -> np.ndarray:
     return np.asarray(jax.device_get(value))
@@ -80,18 +82,26 @@ def _graph_support(
         elif add_self_loops:
             support = support + jnp.eye(support.shape[0], dtype=support.dtype)
 
-    if support.ndim != 2 or support.shape[0] != support.shape[1]:
-        raise ValueError("graph support must be a square matrix.")
+    if support.ndim == 1:
+        if support.size == 0:
+            raise ValueError("diagonal graph support must be non-empty.")
+    elif support.ndim != 2 or support.shape[0] != support.shape[1]:
+        raise ValueError("graph support must be a vector or square matrix.")
     return _as_static_array(support)
 
 
 class GraphConvolution(eqx.Module):
-    """Dense GCN layer ``H -> S H W + b``.
+    """Order-one polynomial graph convolution ``H W_0 + S H W_1 + b``.
 
     ``propagation`` is kept static so only the channel weights and biases are
-    trainable Equinox leaves.
+    trainable Equinox leaves.  Keeping the identity term separate from the
+    graph-propagated term prevents every layer from being an unavoidable
+    low-pass filter and matches the degree-zero/degree-one parameterization
+    used by spectral GCNs. A vector propagation stores a diagonal spectral
+    operator without materializing a dense matrix.
     """
 
+    self_linear: eqx.nn.Linear
     linear: eqx.nn.Linear
     propagation: _StaticArray = eqx.field(static=True)
 
@@ -105,15 +115,25 @@ class GraphConvolution(eqx.Module):
         use_bias: bool = True,
     ) -> None:
         propagation = _as_static_array(propagation)
-        if propagation.ndim != 2 or propagation.shape[0] != propagation.shape[1]:
-            raise ValueError("propagation must be a square matrix.")
+        if propagation.ndim == 1:
+            if propagation.size == 0:
+                raise ValueError("diagonal propagation must be non-empty.")
+        elif propagation.ndim != 2 or propagation.shape[0] != propagation.shape[1]:
+            raise ValueError("propagation must be a vector or square matrix.")
 
         self.propagation = _StaticArray(propagation)
-        self.linear = eqx.nn.Linear(
+        self_key, graph_key = jr.split(key)
+        self.self_linear = eqx.nn.Linear(
             in_channels,
             out_channels,
             use_bias=use_bias,
-            key=key,
+            key=self_key,
+        )
+        self.linear = eqx.nn.Linear(
+            in_channels,
+            out_channels,
+            use_bias=False,
+            key=graph_key,
         )
 
     def __call__(self, x: Array) -> Array:
@@ -133,7 +153,12 @@ class GraphConvolution(eqx.Module):
             raise ValueError("input channel dimension does not match the layer.")
 
         propagation = jnp.asarray(self.propagation.value, dtype=x.dtype)
-        y = jax.vmap(self.linear)(propagation @ x)
+        if propagation.ndim == 1:
+            propagated = propagation[:, None] * x
+        else:
+            propagated = propagation @ x
+        y = jax.vmap(self.self_linear)(x)
+        y = y + jax.vmap(self.linear)(propagated)
         if squeeze_output and y.shape[-1] == 1:
             return y[:, 0]
         return y
@@ -198,3 +223,208 @@ class GCN(eqx.Module):
         if squeeze_output and x.ndim == 2 and x.shape[-1] == 1:
             return x[:, 0]
         return x
+
+
+class GCNReadout(eqx.Module):
+    """Residual GCN feature filter followed by a global residual readout.
+
+    The graph block supplies the local/topological inductive bias while the
+    readout lets the generator model long-range dependencies between graph
+    locations.  This is the same high-level split used by the GCN backbone in
+    Topological Flow Matching, without its time-conditioning branch. The graph
+    branch is deliberately shallow and zero-initialized, so this model starts
+    as the corresponding :class:`ResidualNN` and learns an additive graph
+    correction without perturbing the MLP input.
+    """
+
+    graph: GCN
+    readout: ResidualNN
+    residual_scale: float = eqx.field(static=True)
+
+    def __init__(
+        self,
+        in_size: int,
+        out_size: int,
+        width_size: int,
+        depth: int,
+        *,
+        adjacency: Array | None = None,
+        propagation: Array | None = None,
+        key: Array,
+        residual_scale: float = 0.1,
+    ) -> None:
+        if residual_scale < 0.0:
+            raise ValueError("residual_scale must be non-negative.")
+        self.residual_scale = float(residual_scale)
+        graph_key = jr.fold_in(key, 1)
+        graph = GCN(
+            in_size,
+            out_size,
+            width_size,
+            depth=1,
+            adjacency=adjacency,
+            propagation=propagation,
+            key=graph_key,
+        )
+        self.graph = eqx.tree_at(
+            lambda candidate: (
+                candidate.layers[-1].self_linear.weight,
+                candidate.layers[-1].self_linear.bias,
+                candidate.layers[-1].linear.weight,
+            ),
+            graph,
+            (
+                jnp.zeros_like(graph.layers[-1].self_linear.weight),
+                jnp.zeros_like(graph.layers[-1].self_linear.bias),
+                jnp.zeros_like(graph.layers[-1].linear.weight),
+            ),
+        )
+        self.readout = ResidualNN(
+            in_size,
+            out_size,
+            width_size,
+            depth=depth,
+            key=key,
+        )
+
+    def __call__(self, x: Array) -> Array:
+        return self.readout(x) + self.residual_scale * self.graph(x)
+
+
+def _gcn_readout_parameter_count(
+    signal_size: int,
+    width_size: int,
+    depth: int,
+) -> int:
+    """Analytic trainable-parameter count for :class:`GCNReadout`."""
+
+    residual = (
+        3 * signal_size * width_size
+        + 2 * depth * width_size
+        + 2 * (depth - 1) * width_size**2
+        + signal_size
+    )
+    graph = 5 * width_size + 1
+    return residual + graph
+
+
+def _matched_component_width(
+    component_sizes: tuple[int, ...],
+    *,
+    reference_width: int,
+    depth: int,
+) -> int:
+    """Match a component-factorized model to one full-width GCN readout."""
+
+    signal_size = sum(component_sizes)
+    target = _gcn_readout_parameter_count(signal_size, reference_width, depth)
+
+    def factorized_count(width: int) -> int:
+        return sum(
+            _gcn_readout_parameter_count(size, width, depth)
+            for size in component_sizes
+        )
+
+    return min(
+        range(1, reference_width + 1),
+        key=lambda width: (abs(factorized_count(width) - target), width),
+    )
+
+
+class HodgeDecomposedGCNReadout(eqx.Module):
+    """Parameter-matched GCN readouts separated by Hodge component.
+
+    The input and output are assumed to be in a Hodge spectral frame whose
+    components are contiguous. Each component receives an independent GCN
+    readout and cannot leak into another component. The component width is
+    chosen automatically so the total trainable parameter count is as close as
+    possible to a single full-signal :class:`GCNReadout` at ``width_size``.
+    """
+
+    components: tuple[GCNReadout, ...]
+    component_sizes: tuple[int, ...] = eqx.field(static=True)
+    component_width: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        component_propagations: tuple[Array, ...],
+        width_size: int,
+        depth: int,
+        *,
+        key: Array,
+        residual_scale: float = 0.1,
+    ) -> None:
+        if not component_propagations:
+            raise ValueError("At least one non-empty Hodge component is required.")
+        propagations = tuple(jnp.asarray(value) for value in component_propagations)
+        if any(value.ndim != 1 or value.size == 0 for value in propagations):
+            raise ValueError("Hodge component propagations must be non-empty vectors.")
+
+        self.component_sizes = tuple(int(value.size) for value in propagations)
+        self.component_width = _matched_component_width(
+            self.component_sizes,
+            reference_width=width_size,
+            depth=depth,
+        )
+        keys = jr.split(key, len(propagations))
+        self.components = tuple(
+            GCNReadout(
+                size,
+                size,
+                self.component_width,
+                depth,
+                propagation=propagation,
+                key=component_key,
+                residual_scale=residual_scale,
+            )
+            for size, propagation, component_key in zip(
+                self.component_sizes, propagations, keys, strict=True
+            )
+        )
+
+    def __call__(self, x: Array) -> Array:
+        if x.ndim != 1 or x.size != sum(self.component_sizes):
+            raise ValueError(
+                "HodgeDecomposedGCNReadout expects one flattened spectral cochain."
+            )
+        outputs = []
+        start = 0
+        for size, component in zip(
+            self.component_sizes, self.components, strict=True
+        ):
+            stop = start + size
+            outputs.append(component(x[start:stop]))
+            start = stop
+        return jnp.concatenate(outputs)
+
+
+class HodgeProjectedReadout(eqx.Module):
+    """Constrain a readout to a fixed orthonormal Hodge subspace.
+
+    The wrapped model and its trainable parameter count are unchanged. Only
+    its output is projected, making this a matched test of whether a known
+    exact/coexact/harmonic support constraint is a useful inductive bias.
+    """
+
+    readout: eqx.Module
+    basis: _StaticArray = eqx.field(static=True)
+
+    def __init__(self, readout: eqx.Module, basis: Array) -> None:
+        basis = _as_static_array(basis)
+        if basis.ndim != 2 or basis.shape[1] == 0:
+            raise ValueError("basis must have shape [ambient_size, subspace_size].")
+        gram = basis.T @ basis
+        if not np.allclose(gram, np.eye(basis.shape[1]), atol=1e-4, rtol=1e-4):
+            raise ValueError("basis columns must be orthonormal.")
+        self.readout = readout
+        self.basis = _StaticArray(basis)
+
+    def __call__(self, x: Array) -> Array:
+        output = self.readout(x)
+        basis = jnp.asarray(self.basis.value, dtype=output.dtype)
+        if output.ndim != 1 or output.size != basis.shape[0]:
+            raise ValueError(
+                "wrapped readout output must be a flat ambient cochain matching "
+                "the projection basis."
+            )
+        return basis @ (basis.T @ output)

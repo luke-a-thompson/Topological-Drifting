@@ -31,6 +31,8 @@ from topological_drifting.topology.laplacians import (
     adjacency_from_comb_unnorm,
     graph_laplacian,
     hodge_laplacian,
+    infer_self_adjoint_mass,
+    symmetric_laplacian,
 )
 
 
@@ -425,7 +427,11 @@ class _BaseDataset(DatasetProtocol):
         return dict(self._arrays)
 
     def _activate_spectral_frame(
-        self, eigenvectors: np.ndarray, eigenvalues: np.ndarray
+        self,
+        eigenvectors: np.ndarray,
+        eigenvalues: np.ndarray,
+        *,
+        mass: np.ndarray | None = None,
     ) -> None:
         eigenvectors = np.asarray(eigenvectors, dtype=np.float64)
         eigenvalues = np.asarray(eigenvalues, dtype=np.float64)
@@ -437,10 +443,23 @@ class _BaseDataset(DatasetProtocol):
                 raise ValueError(
                     f"field {name!r} has size {array.shape[-1]}, expected {ambient_size}"
                 )
-        self._spectral_eigenvectors = eigenvectors
+        if mass is None:
+            analysis_basis = eigenvectors
+            synthesis_basis = eigenvectors
+        else:
+            mass = np.asarray(mass, dtype=np.float64)
+            if mass.shape != (ambient_size,) or np.any(mass <= 0.0):
+                raise ValueError(
+                    "spectral mass must have one positive entry per ambient cell."
+                )
+            sqrt_mass = np.sqrt(mass)
+            analysis_basis = sqrt_mass[:, None] * eigenvectors
+            synthesis_basis = eigenvectors / sqrt_mass[:, None]
+
+        self._spectral_eigenvectors = synthesis_basis
         self._spectral_eigenvalues = eigenvalues
         self._arrays = {
-            name: _to_host_jax_array(np.asarray(array) @ eigenvectors)
+            name: _to_host_jax_array(np.asarray(array) @ analysis_basis)
             for name, array in self._arrays.items()
         }
 
@@ -756,10 +775,18 @@ class TrafficDataset(_BaseDataset):
         )
         if spectral:
             laplacian = self.laplacian(laplacian_kind)
-            eigenvalues, eigenvectors = np.linalg.eigh(
-                0.5 * (laplacian + laplacian.T)
+            mass = self.laplacian_mass(laplacian_kind)
+            operator = symmetric_laplacian(laplacian, mass)
+            eigenvalues, eigenvectors = np.linalg.eigh(operator)
+            psd_tolerance = 1e-10 * max(1.0, float(np.max(np.abs(eigenvalues))))
+            if float(eigenvalues[0]) < -psd_tolerance:
+                raise ValueError("traffic Hodge operator is not positive semidefinite.")
+            eigenvalues = np.maximum(eigenvalues, 0.0)
+            self._activate_spectral_frame(
+                eigenvectors,
+                eigenvalues,
+                mass=mass,
             )
-            self._activate_spectral_frame(eigenvectors, eigenvalues)
 
     def laplacian(self, kind: TrafficKind = "default") -> np.ndarray:
         if kind == "default":
@@ -769,6 +796,16 @@ class TrafficDataset(_BaseDataset):
         if kind == "hodge_norm":
             return load_traffic_laplacian(self.data_root)
         raise ValueError(f"traffic has no Laplacian {kind!r}; available: {self.LAPLACIANS}")
+
+    def laplacian_mass(self, kind: TrafficKind = "default") -> np.ndarray:
+        """Return the edge mass that makes the requested operator self-adjoint."""
+
+        if kind == "default":
+            kind = "hodge"
+        laplacian = self.laplacian(kind)
+        if kind == "hodge":
+            return np.ones(laplacian.shape[0], dtype=np.float64)
+        return infer_self_adjoint_mass(laplacian)
 
     @property
     def b1(self) -> np.ndarray:

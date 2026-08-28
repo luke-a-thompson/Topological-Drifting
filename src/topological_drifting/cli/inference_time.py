@@ -38,7 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--width-size", type=int)
     parser.add_argument("--depth", type=int)
-    parser.add_argument("--model-kind", choices=("residual_nn", "residual_map", "gcn"))
+    parser.add_argument(
+        "--model-kind",
+        choices=(
+            "residual_nn",
+            "residual_map",
+            "gcn",
+            "hodge_decomposed_gcn",
+        ),
+    )
+    parser.add_argument("--gcn-residual-scale", type=float, default=0.1)
     parser.add_argument(
         "--checkpoint",
         type=Path,
@@ -109,6 +118,7 @@ def main(argv: list[str] | None = None) -> None:
         width_size=args.width_size,
         depth=args.depth,
         model_kind=args.model_kind,
+        gcn_residual_scale=args.gcn_residual_scale,
     )
     if args.checkpoint is not None:
         model = load_model(args.checkpoint, model)
