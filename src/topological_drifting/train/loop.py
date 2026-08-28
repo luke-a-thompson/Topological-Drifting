@@ -12,29 +12,30 @@ to an Equinox artefact; ``load_model`` + ``evaluate`` run the final test on it.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import optax
+from cyreal.loader import DataLoader
+from cyreal.transforms import BatchTransform
 from jax import Array
 from tqdm.auto import tqdm
 
-from cyreal.loader import DataLoader
-from cyreal.transforms import BatchTransform
-
-from topological_drifting.data.datasets import Ordering, _BaseDataset
+from topological_drifting.data.datasets import BaseDataset, Ordering
 
 Batch = dict[str, Array]
 LossFn = Callable[[eqx.Module, Batch, Array, Array], Array]
 SelectionFn = Callable[[eqx.Module, Array], float]
+EvaluationFn = Callable[..., float]
 
 
 def make_loader(
-    dataset: _BaseDataset,
+    dataset: BaseDataset,
     batch_size: int,
     *,
     ordering: Ordering = "shuffle",
@@ -61,7 +62,7 @@ def make_loader(
     )
 
 
-def make_eval_loader(dataset: _BaseDataset, batch_size: int) -> DataLoader:
+def make_eval_loader(dataset: BaseDataset, batch_size: int) -> DataLoader:
     """A deterministic loader that scores every sample exactly once.
 
     Uses sequential ordering and pads (rather than drops or wraps) the final
@@ -158,6 +159,7 @@ def train(
     epochs: int = 1,
     checkpoint_path: str | Path | None = None,
     selection_fn: SelectionFn | None = None,
+    evaluation_fn: EvaluationFn = evaluate,
     progress: bool = False,
 ) -> tuple[eqx.Module, eqx.Module, Any, dict[str, list[float]]]:
     """Train over ``epochs`` using the canonical Cyreal loop.
@@ -215,12 +217,10 @@ def train(
         train_epoch_loss = float(sum(losses) / max(len(losses), 1))
         history["train_epoch"].append(train_epoch_loss)
 
-        val_loss = evaluate(model, val_loader, loss_fn, key=val_key)
+        val_loss = evaluation_fn(model, val_loader, loss_fn, key=val_key)
         history["val"].append(val_loss)
         selection_score = (
-            val_loss
-            if selection_fn is None
-            else selection_fn(model, selection_key)
+            val_loss if selection_fn is None else selection_fn(model, selection_key)
         )
         history["selection"].append(selection_score)
         if progress:
@@ -238,9 +238,11 @@ def train(
     if checkpoint_path is not None:
         best_model = load_model(checkpoint_path, final_model)
     key, test_key = jr.split(key)
-    history["test"].append(evaluate(best_model, test_loader, loss_fn, key=test_key))
+    history["test"].append(
+        evaluation_fn(best_model, test_loader, loss_fn, key=test_key)
+    )
     history["test_final"].append(
-        evaluate(final_model, test_loader, loss_fn, key=test_key)
+        evaluation_fn(final_model, test_loader, loss_fn, key=test_key)
     )
     history["best_epoch"].append(best_epoch)
     return best_model, final_model, opt_state, history

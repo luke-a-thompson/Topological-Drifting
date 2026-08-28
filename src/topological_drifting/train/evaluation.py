@@ -1,9 +1,6 @@
-"""Paper-comparable Wasserstein evaluation for the drifting loops.
+"""Paper-comparable debiased Sinkhorn evaluation for the drifting loops.
 
-Training reports the optimization loss; these helpers score the learned
-endpoint distribution with the Sinkhorn settings used by TFM/TSB: GeomLoss
-``SamplesLoss(loss="sinkhorn", p=1 or p=2, blur=0.05)`` with a square root
-applied to the p=2 value.
+Training reports the optimization loss; these helpers score the learned endpoint distribution with the settings used by TFM: GeomLoss ``SamplesLoss(loss="sinkhorn", p=1 or p=2, blur=0.05)`` with a square root applied to the p=2 value. GeomLoss returns a debiased entropic Sinkhorn divergence here, not the exact Wasserstein distance; the legacy ``w1`` result keys are retained for compatibility with the released benchmark.
 
 The evaluators consume batches through the same Cyreal loader and ``generate``
 convention as :mod:`topological_drifting.train.loop` and
@@ -13,7 +10,8 @@ one place rather than being re-derived here.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.random as jr
@@ -75,7 +73,7 @@ def sinkhorn_wasserstein(
     backend: str = "auto",
     device: str | None = None,
 ) -> dict[str, float]:
-    """Return GeomLoss W1 and sqrt-W2 between two empirical distributions."""
+    """Return p=1 and square-root p=2 debiased Sinkhorn divergences."""
 
     torch, SamplesLoss = _load_metric_deps()
     pred_np = _flatten_samples(pred)
@@ -104,9 +102,7 @@ def sinkhorn_wasserstein(
             # descent can make its theoretically nonnegative debiased divergence
             # negative on the single-cell PHATE clouds.
             kwargs["scaling"] = p2_scaling
-        loss = SamplesLoss(
-            loss="sinkhorn", p=p, blur=blur, backend=backend, **kwargs
-        )
+        loss = SamplesLoss(loss="sinkhorn", p=p, blur=blur, backend=backend, **kwargs)
         if pred_w is None:
             value = loss(pred_t, target_t)
         else:
@@ -142,7 +138,7 @@ def endpoint_wasserstein(
     backend: str = "auto",
     device: str | None = None,
 ) -> dict[str, float]:
-    """Score one batch of generated endpoints against its targets (W1/sqrt-W2).
+    """Score one batch with the benchmark's two Sinkhorn divergences.
 
     Shares the ``(model, batch, mask, key)`` shape of the training loss; ``mask``
     drops padded rows before the metric is computed.
@@ -182,7 +178,7 @@ def evaluate_endpoint_wasserstein(
     backend: str = "auto",
     device: str | None = None,
 ) -> dict[str, float | int]:
-    """Evaluate generated endpoints against target samples with W1/sqrt-W2.
+    """Evaluate generated endpoints with the benchmark's Sinkhorn divergences.
 
     Empirical matching tasks are evaluated exactly once on the full dataset.
     Generation tasks draw ``n_samples`` fresh source points per repeat and compare
@@ -249,9 +245,7 @@ def evaluate_endpoint_wasserstein(
                 source_key, (n_samples, *sample_shape), dtype=source_dtype
             )
         else:
-            model_input = sampler(
-                source_key, n_samples, sample_shape, source_dtype
-            )
+            model_input = sampler(source_key, n_samples, sample_shape, source_dtype)
         pred = jax.vmap(model)(model_input)
 
         if fixed_target is None:
@@ -321,7 +315,9 @@ def evaluate_single_cell_phate_wasserstein(
         target=target,
         source=source,
     )
-    transform = dataset.inverse_transform if output_transform is None else output_transform
+    transform = (
+        dataset.inverse_transform if output_transform is None else output_transform
+    )
     pred = np.asarray(transform(pred)).squeeze(0)
     if pred.shape != true_times.shape or phate.shape[0] != true_times.size:
         raise ValueError("single-cell predictions, labels, and PHATE rows must align")

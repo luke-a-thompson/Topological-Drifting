@@ -107,9 +107,7 @@ def _prepare_field_inputs(
     disp_neg = displacement[:, :negative_count]
     disp_pos = displacement[:, negative_count:]
     if mask is not None:
-        if not (
-            x.shape[0] == ypos.shape[0] == yneg.shape[0] == mask.shape[0]
-        ):
+        if not (x.shape[0] == ypos.shape[0] == yneg.shape[0] == mask.shape[0]):
             raise ValueError("A shared mask requires equal batch dimensions.")
         valid_pairs = mask[:, None] & mask[None, :]
         valid_neg = valid_pairs
@@ -138,9 +136,7 @@ def _prepare_field_inputs(
 
     if exclude_self:
         if x.shape[0] != yneg.shape[0]:
-            raise ValueError(
-                "Self-exclusion requires equal query and negative counts."
-            )
+            raise ValueError("Self-exclusion requires equal query and negative counts.")
         # Match the released implementation: this remains a valid affinity
         # entry but receives a large normalized-distance penalty.
         dist_neg = dist_neg + 100.0 * jnp.eye(x.shape[0], dtype=dist_neg.dtype)
@@ -241,16 +237,14 @@ def drifting_sample_loss(
     def normalize(field: Array) -> Array:
         drift_target = geometry.update(old_scaled_gen, field, 1.0)
         mean_sq_norm = (
-            geometry.paired_sq_distance(old_scaled_gen, drift_target)
-            / feature_size
+            geometry.paired_sq_distance(old_scaled_gen, drift_target) / feature_size
         )
         if mask is None:
             mean_sq_norm = jnp.mean(mean_sq_norm)
         else:
             weight = mask.astype(mean_sq_norm.dtype)
-            mean_sq_norm = (
-                jnp.sum(mean_sq_norm * weight)
-                / jnp.maximum(jnp.sum(weight), 1.0)
+            mean_sq_norm = jnp.sum(mean_sq_norm * weight) / jnp.maximum(
+                jnp.sum(weight), 1.0
             )
         drift_scale = jnp.sqrt(jnp.maximum(mean_sq_norm, eps))
         return field / jax.lax.stop_gradient(drift_scale)
@@ -267,9 +261,7 @@ def drifting_sample_loss(
             field = normalize(field)
         drift = field if drift is None else drift + field
     assert drift is not None
-    target = jax.lax.stop_gradient(
-        geometry.update(old_scaled_gen, drift, 1.0)
-    )
+    target = jax.lax.stop_gradient(geometry.update(old_scaled_gen, drift, 1.0))
     return geometry.paired_sq_distance(scaled_gen, target) / feature_size
 
 
@@ -316,136 +308,5 @@ def drifting_loss(
         kernel_normalization=kernel_normalization,
         normalize_drift=normalize_drift,
     )
-    weight = mask.astype(per_sample.dtype)
-    return jnp.sum(per_sample * weight) / jnp.maximum(jnp.sum(weight), 1.0)
-
-
-def trajectory_drifting_loss(
-    model: eqx.Module,
-    batch: dict[str, Array],
-    mask: Array,
-    key: Array,
-    *,
-    geometry: DriftGeometry,
-    intermediate_weight: float = 0.25,
-    target: str = "x1",
-    source: str | None = None,
-    sampler: SourceSampler | None = None,
-    temp: float = 0.05,
-    temps: tuple[float, ...] | None = None,
-    noise_scale: float = 1.0,
-    normalize_distances: bool = False,
-    kernel_normalization: str = "y",
-    normalize_drift: bool = False,
-) -> Array:
-    """Drifting loss on the final state plus light trajectory supervision.
-
-    The final state retains unit weight. Earlier refinement states share
-    ``intermediate_weight`` in total, so changing the number of inference
-    steps does not silently increase the auxiliary objective's strength.
-    """
-
-    if intermediate_weight < 0.0:
-        raise ValueError("intermediate_weight must be non-negative.")
-    if not hasattr(model, "trajectory"):
-        raise TypeError("trajectory_drifting_loss requires model.trajectory().")
-
-    pos = batch[target].astype(jnp.float32)
-    if source is not None:
-        model_input = batch[source].astype(jnp.float32)
-    elif sampler is not None:
-        model_input = sampler(key, pos.shape[0], pos.shape[1:], pos.dtype)
-    else:
-        model_input = noise_scale * jr.normal(key, pos.shape, dtype=pos.dtype)
-
-    stages = jax.vmap(model.trajectory)(model_input)
-    losses = tuple(
-        drifting_sample_loss(
-            stage,
-            pos,
-            geometry,
-            mask=mask,
-            temp=temp,
-            temps=temps,
-            normalize_distances=normalize_distances,
-            kernel_normalization=kernel_normalization,
-            normalize_drift=normalize_drift,
-        )
-        for stage in stages
-    )
-    per_sample = losses[-1]
-    if len(losses) > 1 and intermediate_weight > 0.0:
-        per_sample = per_sample + intermediate_weight * (
-            sum(losses[:-1]) / (len(losses) - 1)
-        )
-        per_sample = per_sample / (1.0 + intermediate_weight)
-    weight = mask.astype(per_sample.dtype)
-    return jnp.sum(per_sample * weight) / jnp.maximum(jnp.sum(weight), 1.0)
-
-
-def componentwise_drifting_loss(
-    model: eqx.Module,
-    batch: dict[str, Array],
-    mask: Array,
-    key: Array,
-    *,
-    geometries: tuple[DriftGeometry, ...],
-    component_sizes: tuple[int, ...],
-    target: str = "x1",
-    source: str | None = None,
-    sampler: SourceSampler | None = None,
-    temp: float = 0.05,
-    temps: tuple[float, ...] | None = None,
-    noise_scale: float = 1.0,
-    normalize_distances: bool = False,
-    kernel_normalization: str = "y",
-    normalize_drift: bool = False,
-) -> Array:
-    """Average independently normalized Drifting losses over Hodge components.
-
-    Unlike applying one block-diagonal metric to the concatenated signal, this
-    gives each exact/coexact/harmonic component its own affinities, distance
-    scale, and drift normalization. Components are weighted equally so a
-    low-dimensional physical subspace cannot disappear inside the ambient
-    feature count.
-    """
-
-    if not geometries or len(geometries) != len(component_sizes):
-        raise ValueError("geometries and component_sizes must be equally non-empty.")
-    if any(size <= 0 for size in component_sizes):
-        raise ValueError("component_sizes must be positive.")
-
-    gen, pos = generate(
-        model,
-        batch,
-        key,
-        target=target,
-        source=source,
-        sampler=sampler,
-        noise_scale=noise_scale,
-    )
-    if gen.shape[-1] != sum(component_sizes):
-        raise ValueError("component_sizes must span the final signal axis.")
-
-    component_losses = []
-    start = 0
-    for size, geometry in zip(component_sizes, geometries, strict=True):
-        stop = start + size
-        component_losses.append(
-            drifting_sample_loss(
-                gen[..., start:stop],
-                pos[..., start:stop],
-                geometry,
-                mask=mask,
-                temp=temp,
-                temps=temps,
-                normalize_distances=normalize_distances,
-                kernel_normalization=kernel_normalization,
-                normalize_drift=normalize_drift,
-            )
-        )
-        start = stop
-
-    per_sample = sum(component_losses) / len(component_losses)
     weight = mask.astype(per_sample.dtype)
     return jnp.sum(per_sample * weight) / jnp.maximum(jnp.sum(weight), 1.0)

@@ -1,0 +1,7 @@
+# Dataset notice
+
+This directory contains only the 13 files read by the paper suite. They were copied byte-for-byte from the official Topological Flow Matching artifact pinned at commit `50fac00142595375a72b893b7fd6b40691debe21`; the code pin is recorded in [`../external/revisions.json`](../external/revisions.json). File roles, sizes, and hashes are machine-readable in [`manifest.json`](manifest.json), and `SHA256SUMS` supports direct integrity checking.
+
+The task provenance and preprocessing follow Wyrwal, Ceylan, and Tong, *Topological Flow Matching* (2026). The upstream repository is MIT-licensed and aggregates brain fMRI, earthquake, PEMS04 traffic, single-cell, and Pacific ocean benchmark data, but it does not provide per-dataset source or license notices. A software repository license does not necessarily establish redistribution rights for every underlying dataset. Before making a public artifact release, the authors must verify the original license and required citation for each task or replace the corresponding binary with an authenticated download/preparation script. This notice is deliberately explicit because checksum provenance is not a substitute for dataset permission.
+
+No training code reads the larger raw/intermediate files that were present during development. Those files remain recoverable from the pre-cleanup archive branch but are intentionally excluded from the submission artifact.

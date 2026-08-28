@@ -12,13 +12,23 @@ import statistics
 import subprocess
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 
+def file_sha256(path: Path) -> str:
+    """Return the SHA-256 digest of a file without loading it all at once."""
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def parse_seeds(value: str) -> list[int]:
@@ -53,20 +63,41 @@ def git_provenance(repo: Path) -> dict[str, Any]:
     revision = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
     ).strip()
-    diff = subprocess.check_output(
-        ["git", "-C", str(repo), "diff", "--binary", "HEAD"]
-    )
+    diff = subprocess.check_output(["git", "-C", str(repo), "diff", "--binary", "HEAD"])
     status = subprocess.check_output(
         ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
         text=True,
     )
+    untracked_files = sorted(
+        line[3:] for line in status.splitlines() if line.startswith("?? ")
+    )
+    untracked_digest = hashlib.sha256()
+    for relative in untracked_files:
+        path = repo / relative
+        if path.is_file():
+            untracked_digest.update(relative.encode())
+            untracked_digest.update(b"\0")
+            untracked_digest.update(bytes.fromhex(file_sha256(path)))
+    state_digest = hashlib.sha256()
+    state_digest.update(diff)
+    state_digest.update(untracked_digest.digest())
+    lockfile = repo / "uv.lock"
+    exact_tags = sorted(
+        tag
+        for tag in subprocess.check_output(
+            ["git", "-C", str(repo), "tag", "--points-at", "HEAD"], text=True
+        ).splitlines()
+        if tag
+    )
     return {
+        "exact_tags": exact_tags,
         "source_revision": revision,
         "worktree_dirty": bool(status),
         "worktree_diff_sha256": hashlib.sha256(diff).hexdigest(),
-        "untracked_files": [
-            line[3:] for line in status.splitlines() if line.startswith("?? ")
-        ],
+        "untracked_files": untracked_files,
+        "untracked_content_sha256": untracked_digest.hexdigest(),
+        "worktree_state_sha256": state_digest.hexdigest(),
+        "uv_lock_sha256": file_sha256(lockfile) if lockfile.is_file() else None,
     }
 
 
@@ -185,9 +216,7 @@ def record_values(record: Mapping[str, Any]) -> dict[str, float]:
     training = record["training"]
     inference = record["inference"]
     evaluation = record.get("evaluation", {})
-    parameter_count = record.get(
-        "parameter_count", record.get("parameter_count_total")
-    )
+    parameter_count = record.get("parameter_count", record.get("parameter_count_total"))
     if parameter_count is None:
         raise ValueError("benchmark record has no parameter count")
 
@@ -197,7 +226,9 @@ def record_values(record: Mapping[str, Any]) -> dict[str, float]:
             training.get("loss_evaluation_seconds"),
             training.get("selection_seconds"),
         ]
-        present_parts = [float(value) for value in validation_parts if value is not None]
+        present_parts = [
+            float(value) for value in validation_parts if value is not None
+        ]
         validation_seconds = sum(present_parts) if present_parts else None
 
     values: dict[str, float] = {
@@ -244,6 +275,7 @@ def validate_record(
     seed: int,
     require_gpu: bool,
     expected: Mapping[str, Any] | None = None,
+    variant: str | None = None,
 ) -> dict[str, Any]:
     record = json.loads(path.read_text())
     if record.get("status") != "complete":
@@ -253,6 +285,8 @@ def validate_record(
             f"record identity mismatch in {path}: "
             f"{record.get('method')}/{record.get('task')}"
         )
+    if variant is not None and record.get("variant") != variant:
+        raise ValueError(f"record variant mismatch in {path}")
     if _record_seed(record) != seed:
         raise ValueError(f"record seed mismatch in {path}")
     if require_gpu and not _runtime_uses_gpu(record["runtime"]):
@@ -309,6 +343,7 @@ def execute_suite(
                     seed=run["seed"],
                     require_gpu=require_gpu,
                     expected=run.get("expected"),
+                    variant=run.get("variant"),
                 )
             except (KeyError, TypeError, ValueError):
                 pass
@@ -318,9 +353,7 @@ def execute_suite(
                 write_suite_outputs(output_dir, suite)
                 continue
         elif record.exists() and not overwrite:
-            raise FileExistsError(
-                f"{record} exists; pass --resume or --overwrite"
-            )
+            raise FileExistsError(f"{record} exists; pass --resume or --overwrite")
 
         run["status"] = "running"
         write_suite_outputs(output_dir, suite)
@@ -341,6 +374,7 @@ def execute_suite(
                 seed=run["seed"],
                 require_gpu=require_gpu,
                 expected=run.get("expected"),
+                variant=run.get("variant"),
             )
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
             run["status"] = "failed"
@@ -379,12 +413,18 @@ def aggregate_runs(
     *,
     output_dir: Path,
 ) -> list[dict[str, Any]]:
-    grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for run in runs:
-        grouped[(str(run["method"]), str(run["task"]))].append(run)
+        grouped[
+            (
+                str(run.get("variant") or run["method"]),
+                str(run["method"]),
+                str(run["task"]),
+            )
+        ].append(run)
 
     aggregates = []
-    for (method, task), group in sorted(grouped.items()):
+    for (variant, method, task), group in sorted(grouped.items()):
         completed = [run for run in group if run["status"] == "complete"]
         values_by_name: dict[str, list[float]] = defaultdict(list)
         for run in completed:
@@ -394,15 +434,12 @@ def aggregate_runs(
         aggregates.append(
             {
                 "method": method,
+                "variant": variant,
                 "task": task,
                 "requested_seeds": [int(run["seed"]) for run in group],
-                "completed_seeds": [
-                    int(run["seed"]) for run in completed
-                ],
+                "completed_seeds": [int(run["seed"]) for run in completed],
                 "failed_seeds": [
-                    int(run["seed"])
-                    for run in group
-                    if run["status"] == "failed"
+                    int(run["seed"]) for run in group if run["status"] == "failed"
                 ],
                 "statistics": {
                     name: _summary(values)
@@ -435,6 +472,7 @@ def write_suite_outputs(
     for run in suite["runs"]:
         row: dict[str, Any] = {
             "method": run["method"],
+            "variant": run.get("variant"),
             "task": run["task"],
             "seed": run["seed"],
             "status": run["status"],
@@ -453,6 +491,7 @@ def write_suite_outputs(
     for aggregate in suite["aggregates"]:
         row = {
             "method": aggregate["method"],
+            "variant": aggregate["variant"],
             "task": aggregate["task"],
             "completed_runs": len(aggregate["completed_seeds"]),
             "failed_runs": len(aggregate["failed_seeds"]),

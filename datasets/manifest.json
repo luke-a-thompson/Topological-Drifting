@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": {
+    "artifact": "Topological Flow Matching",
+    "repository": "https://github.com/KacperWyrwal/topological-flow-matching.git",
+    "revision": "50fac00142595375a72b893b7fd6b40691debe21"
+  },
+  "files": [
+    {"bytes": 3283258, "path": "brain/aligned.mat", "role": "empirical target signals", "sha256": "721bed4efc425cd46d43577e6778c5ab3e6843fb54ac2a298cd2e6a29b4eaa06"},
+    {"bytes": 979890, "path": "brain/lap.mat", "role": "brain graph Laplacian", "sha256": "eb5a480b2934d1ba67cbe2bb22b92560508de45db805e8ccddea7ee158333502"},
+    {"bytes": 3297247, "path": "brain/liberal.mat", "role": "empirical source signals", "sha256": "b204e30f3e45162f2fe7814105689ca756e5beb442999db37c0886703c77481c"},
+    {"bytes": 5530703, "path": "earthquakes/eqs.pkl", "role": "graph, Laplacian, eigenpairs, and yearly fields", "sha256": "ef30c53885cca77473bde840c782eb8243c97b87cf2229bf6af52c9ed3252080"},
+    {"bytes": 76098765, "path": "ocean/ocean_hodge_basis.pt", "role": "gradient and curl spectral Gaussian parameters", "sha256": "b55bbf55009e25ffdf10ba60031697bb4b68216cb1d8e260d3ad3726fb46354c"},
+    {"bytes": 1152, "path": "single_cell/L_eigenvalues.npy", "role": "released eigenvalues", "sha256": "b28f5ded88517639b1e6ba56ec754889efe135b187c283aa14b3cd1819432189"},
+    {"bytes": 18640000, "path": "single_cell/L_eigenvectors.npy", "role": "released eigenvectors", "sha256": "b182cac1bbb5bb06a65ed5b4f5fd124fd2725400583900c150117b4b46562cbd"},
+    {"bytes": 291376, "path": "single_cell/coord.npy", "role": "released PHATE coordinates", "sha256": "48043ea973df494cf8d0a2e825813875ad61c3bebf90be76524c8bb07d67259a"},
+    {"bytes": 18331, "path": "single_cell/label.npy", "role": "cell labels", "sha256": "05c0b004b38c11370b21de81f8099b495b5294745be2eed8acdcb64fc0c76a81"},
+    {"bytes": 145752, "path": "single_cell/mu0.npy", "role": "day-zero mass vector", "sha256": "4956ae6795101cace4d9ab22769517197aba5bf9e84f128ff44b2ba38474700b"},
+    {"bytes": 145752, "path": "single_cell/mu4.npy", "role": "day-four mass vector", "sha256": "6ce3d0c2d3f047c4fe4bc12096df39b61975615f522d2e7cd07a596005795de7"},
+    {"bytes": 40905974, "path": "traffic/PEMSD4_edge_features_matrix.npz", "role": "edge-flow observations", "sha256": "958f4ef0606338e7d89d495a572a29abd50fd5683a6e1f8ac4250271c8688adf"},
+    {"bytes": 5894, "path": "traffic/PEMSD4_hodge_Laplacian.npz", "role": "normalized Hodge Laplacian", "sha256": "68a1f74f3bc5425f3230e92d8b50753d25f93ebe667b217b05926d260e5500ac"}
+  ]
+}

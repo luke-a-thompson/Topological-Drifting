@@ -1,19 +1,11 @@
-"""Cell-complex operators for topology-aware drifting."""
+"""Hodge-operator helpers used by the paper experiments."""
 
-from topological_drifting.topology.cell_complex import CellComplex
 from topological_drifting.topology.laplacians import (
-    adjacency_from_comb_unnorm,
-    graph_laplacian,
-    hodge_laplacian,
     infer_self_adjoint_mass,
     symmetric_laplacian,
 )
 
 __all__ = [
-    "CellComplex",
-    "adjacency_from_comb_unnorm",
-    "graph_laplacian",
-    "hodge_laplacian",
     "infer_self_adjoint_mass",
     "symmetric_laplacian",
 ]

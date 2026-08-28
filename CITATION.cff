@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use this code or evidence, please cite the workshop paper."
+title: "Topological Drifting"
+type: software
+authors:
+  - family-names: Thompson
+    given-names: Luke
+    email: luke.thompson@sydney.edu.au
+  - family-names: Li
+    given-names: Xiaoyu
+  - family-names: Shi
+    given-names: Dai
+  - family-names: Han
+    given-names: Andi
+  - family-names: Gao
+    given-names: Junbin
+repository-code: "https://github.com/luke-a-thompson/Topological-Drifting"
+license: Apache-2.0
+version: 0.1.0
+date-released: 2026-08-28
+preferred-citation:
+  type: conference-paper
+  title: "Euclidean Drifting as a Baseline for Topological Generative Modelling"
+  authors:
+    - family-names: Thompson
+      given-names: Luke
+    - family-names: Li
+      given-names: Xiaoyu
+    - family-names: Shi
+      given-names: Dai
+    - family-names: Han
+      given-names: Andi
+    - family-names: Gao
+      given-names: Junbin
+  year: 2026
+  conference:
+    name: "NeurIPS Workshop on Symmetry and Geometry in Neural Representations"

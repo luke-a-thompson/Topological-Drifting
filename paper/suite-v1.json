@@ -1,0 +1,43 @@
+{
+  "description": "Exact experiment matrix for Euclidean Drifting as a Baseline for Topological Generative Modelling.",
+  "inference": {
+    "batch_size": 512,
+    "repeats": 5,
+    "warmup": 1
+  },
+  "native_protocol": {
+    "kernel_normalization": "xy",
+    "metric_alpha": 0.1,
+    "metric_blur": 0.05,
+    "metric_p2_scaling": 0.9,
+    "normalize_distances": true,
+    "normalize_drift": true,
+    "smooth_tau": 0.5,
+    "split_seed": 0,
+    "temperatures": "0.02,0.05,0.2"
+  },
+  "schema_version": 1,
+  "seeds": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+  "split_manifest": "paper/splits/brain-v1.json",
+  "suite_id": "neurips-workshop-v1",
+  "variants": [
+    {"epochs": 20, "geometry": "euclidean", "id": "brain_mlp_euclidean", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "brain"},
+    {"epochs": 20, "geometry": "hodge", "id": "brain_mlp_hodge", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "brain"},
+    {"epochs": 20, "geometry": "euclidean", "id": "earthquakes_mlp_euclidean", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "hodge", "id": "earthquakes_mlp_hodge", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "euclidean", "id": "traffic_mlp_euclidean", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "traffic"},
+    {"epochs": 20, "geometry": "hodge", "id": "traffic_mlp_hodge", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "traffic"},
+    {"epochs": 20, "geometry": "euclidean", "id": "single_cell_mlp_euclidean", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "single_cell"},
+    {"epochs": 20, "geometry": "hodge", "id": "single_cell_mlp_hodge", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "single_cell"},
+    {"epochs": 20, "geometry": "euclidean", "id": "ocean_mlp_euclidean", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "ocean"},
+    {"epochs": 20, "geometry": "hodge", "id": "ocean_mlp_hodge", "model_kind": "residual_nn", "runner": "native", "spectral": true, "task": "ocean"},
+    {"epochs": 100, "geometry": "euclidean", "id": "brain_gcn_euclidean", "model_kind": "gcn", "runner": "native", "spectral": false, "task": "brain"},
+    {"epochs": 100, "geometry": "hodge", "id": "brain_gcn_hodge", "model_kind": "gcn", "runner": "native", "spectral": false, "task": "brain"},
+    {"epochs": 20, "geometry": "euclidean", "id": "earthquakes_gcn_graph_off", "model_kind": "gcn", "residual_scale": 0.0, "runner": "native", "spectral": false, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "euclidean", "id": "earthquakes_gcn_pointwise", "model_kind": "gcn", "propagation_mode": "pointwise", "runner": "native", "spectral": false, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "euclidean", "id": "earthquakes_gcn_permuted", "model_kind": "gcn", "permutation_seed_offset": 10000, "runner": "native", "spectral": false, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "euclidean", "id": "earthquakes_gcn_euclidean", "model_kind": "gcn", "runner": "native", "spectral": false, "task": "earthquakes"},
+    {"epochs": 20, "geometry": "hodge", "id": "earthquakes_gcn_hodge", "model_kind": "gcn", "runner": "native", "spectral": false, "task": "earthquakes"},
+    {"id": "brain_itfm", "runner": "tfm", "task": "brain"}
+  ]
+}

@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
-
 from cyreal.sources import ArraySource
 
 from topological_drifting.train import evaluation

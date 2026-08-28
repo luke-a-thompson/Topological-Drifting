@@ -1,0 +1,25 @@
+{
+  "algorithm": "numpy.random.default_rng(seed).permutation",
+  "fractions": {
+    "train": 0.72,
+    "validation": 0.08
+  },
+  "num_samples": 1190,
+  "schema_version": 1,
+  "seed": 0,
+  "splits": {
+    "test": {
+      "count": 238,
+      "indices_sha256": "85139a63531b4cf4f31c39e7da05e4752b88abf2741aa7aa4071b519f2a6d078"
+    },
+    "train": {
+      "count": 857,
+      "indices_sha256": "c12112c57a6d63e1ce1020ed7d057cb9dd964cc57911b7cfe19ac3fe4bb1673e"
+    },
+    "val": {
+      "count": 95,
+      "indices_sha256": "67b235868bce2a0f4270b29138ae9e7aca1575095643de338eb0b587ae6cee60"
+    }
+  },
+  "task": "brain"
+}

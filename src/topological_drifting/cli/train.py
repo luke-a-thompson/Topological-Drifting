@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import platform
 import socket
 import statistics
-import subprocess
 import tempfile
 import time
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -24,24 +22,26 @@ import jax.random as jr
 import numpy as np
 import optax
 
-import topological_drifting.train.loop as train_loop
+from topological_drifting.benchmarking import file_sha256, git_provenance
+from topological_drifting.models import GCNReadout
 from topological_drifting.train import (
-    SpectralHodgeCochainGeometry,
-    componentwise_drifting_loss,
     drifting_loss,
+    evaluate,
     evaluate_endpoint_wasserstein,
     evaluate_single_cell_phate_wasserstein,
-    make_experiment_geometry,
     make_eval_loader,
+    make_experiment_geometry,
     make_loader,
     train,
-    trajectory_drifting_loss,
 )
 from topological_drifting.train.experiments import (
     EXPERIMENTS,
+    graph_operator_metadata,
     method_for_geometry,
     resolve_experiment,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def parse_temps(value: str) -> tuple[float, ...]:
@@ -53,9 +53,7 @@ def parse_temps(value: str) -> tuple[float, ...]:
     return temps
 
 
-def format_endpoint_metric(
-    metrics: dict[str, float | int], key: str
-) -> str:
+def format_endpoint_metric(metrics: dict[str, float | int], key: str) -> str:
     value = float(metrics[f"{key}_mean"])
     if int(metrics["repeats"]) == 1:
         return f"{value:.6g}"
@@ -70,10 +68,74 @@ def _block_tree(tree: Any) -> None:
 def _parameter_count(model: eqx.Module) -> int:
     return sum(
         int(leaf.size)
-        for leaf in jax.tree_util.tree_leaves(
-            eqx.filter(model, eqx.is_inexact_array)
-        )
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
     )
+
+
+def _active_parameter_count(
+    model: eqx.Module,
+    *,
+    residual_scale: float,
+    propagation_mode: str,
+) -> int:
+    total = _parameter_count(model)
+    if not isinstance(model, GCNReadout):
+        return total
+    if residual_scale == 0.0:
+        return total - _parameter_count(model.graph)
+    if propagation_mode == "pointwise":
+        inactive = sum(int(layer.linear.weight.size) for layer in model.graph.layers)
+        return total - inactive
+    return total
+
+
+def _graph_term_diagnostics(
+    model: eqx.Module,
+    inputs: jax.Array,
+) -> dict[str, Any] | None:
+    """Measure graph and pointwise terms in each trained graph layer."""
+
+    if not isinstance(model, GCNReadout):
+        return None
+    hidden = inputs[..., None] if inputs.ndim == 2 else inputs
+    layers = []
+    for index, layer in enumerate(model.graph.layers):
+        propagation = jnp.asarray(layer.propagation.value, dtype=hidden.dtype)
+
+        def terms(sample, propagation=propagation, layer=layer):
+            if propagation.ndim == 1:
+                propagated = propagation[:, None] * sample
+            else:
+                propagated = propagation @ sample
+            pointwise = jax.vmap(layer.self_linear)(sample)
+            graph = jax.vmap(layer.linear)(propagated)
+            return pointwise, graph
+
+        pointwise, graph = jax.vmap(terms)(hidden)
+        pointwise_norm = jnp.mean(
+            jnp.linalg.vector_norm(pointwise.reshape(pointwise.shape[0], -1), axis=1)
+        )
+        graph_norm = jnp.mean(
+            jnp.linalg.vector_norm(graph.reshape(graph.shape[0], -1), axis=1)
+        )
+        pointwise_value, graph_value = jax.device_get((pointwise_norm, graph_norm))
+        layers.append(
+            {
+                "layer": index,
+                "mean_pointwise_norm": float(pointwise_value),
+                "mean_graph_norm": float(graph_value),
+                "graph_to_pointwise_ratio": float(
+                    graph_value / max(float(pointwise_value), 1e-12)
+                ),
+            }
+        )
+        hidden = pointwise + graph
+        if index + 1 < len(model.graph.layers):
+            hidden = model.graph.activation(hidden)
+    return {
+        "layers": layers,
+        "final_layer_ratio": layers[-1]["graph_to_pointwise_ratio"],
+    }
 
 
 def _memory_stats() -> dict[str, int] | None:
@@ -105,38 +167,19 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def _git_provenance() -> dict[str, Any]:
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], text=True
-    ).strip()
-    diff = subprocess.check_output(["git", "diff", "--binary", "HEAD"])
-    return {
-        "source_revision": revision,
-        "worktree_dirty": bool(diff),
-        "worktree_diff_sha256": hashlib.sha256(diff).hexdigest(),
-    }
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", choices=tuple(EXPERIMENTS))
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--optimizer", choices=("adamw", "adam"), default="adamw")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float)
     parser.add_argument("--width-size", type=int)
     parser.add_argument("--depth", type=int)
     parser.add_argument(
         "--model-kind",
-        choices=(
-            "residual_nn",
-            "residual_map",
-            "gcn",
-            "hodge_decomposed_gcn",
-            "few_step_refiner",
-        ),
+        choices=("residual_nn", "gcn"),
     )
     parser.add_argument(
         "--gcn-residual-scale",
@@ -145,65 +188,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scale of the zero-initialized additive GCN correction.",
     )
     parser.add_argument(
-        "--few-step-steps",
+        "--gcn-propagation-mode",
+        choices=("native", "pointwise"),
+        default="native",
+        help="Use the graph operator or retain only the trainable pointwise correction.",
+    )
+    parser.add_argument(
+        "--operator-permutation-seed",
         type=int,
-        default=4,
-        help="Number of inference-time refinement steps in the hybrid model.",
-    )
-    parser.add_argument(
-        "--few-step-kappa",
-        type=float,
-        default=0.0,
-        help="Hodge heat strength; zero is the matched Euclidean control.",
-    )
-    parser.add_argument(
-        "--few-step-width-size",
-        type=int,
-        help="Refiner width, independently of the loaded base architecture.",
-    )
-    parser.add_argument(
-        "--few-step-depth",
-        type=int,
-        help="Refiner depth, independently of the loaded base architecture.",
-    )
-    parser.add_argument(
-        "--few-step-control-mode",
-        choices=("shared", "untied"),
-        default="shared",
-    )
-    parser.add_argument(
-        "--few-step-condition-on-base",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-    )
-    parser.add_argument(
-        "--few-step-heat-schedule",
-        choices=("constant", "frontloaded"),
-        default="constant",
-    )
-    parser.add_argument(
-        "--few-step-velocity-scale",
-        type=float,
-        default=1.0,
-    )
-    parser.add_argument(
-        "--few-step-freeze-base",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    parser.add_argument(
-        "--few-step-intermediate-loss-weight",
-        type=float,
-        default=0.0,
-        help=(
-            "Total auxiliary Drifting-loss weight shared by intermediate "
-            "refinement states; zero trains only the final state."
-        ),
-    )
-    parser.add_argument(
-        "--base-checkpoint",
-        type=Path,
-        help="Frozen one-step GCN checkpoint used by --model-kind=few_step_refiner.",
+        help="Permute both axes of the spatial GCN operator with this seed.",
     )
     parser.add_argument(
         "--temps",
@@ -230,15 +223,14 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    parser.add_argument(
-        "--componentwise-hodge-loss",
-        action="store_true",
-        help=(
-            "Build independent Drifting fields for released Hodge components; "
-            "currently supported by ocean with hodge_decomposed_gcn."
-        ),
-    )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--split-seed",
+        type=int,
+        default=0,
+        help="Data-partition seed, kept separate from the model seed.",
+    )
+    parser.add_argument("--variant-id", help="Paper-suite variant identifier.")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument(
         "--spectral",
@@ -301,31 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     method = method_for_geometry(args.geometry)
-    if args.model_kind == "few_step_refiner":
-        method = (
-            "topological_few_step_hybrid"
-            if args.few_step_kappa > 0.0
-            else "euclidean_few_step_hybrid"
-        )
-        if args.base_checkpoint is None:
-            raise ValueError("few_step_refiner requires --base-checkpoint.")
-        if args.few_step_freeze_base and args.optimizer == "adamw":
-            raise ValueError(
-                "few_step_refiner requires --optimizer adam so the frozen base "
-                "is not changed by decoupled weight decay."
-            )
-        if args.few_step_intermediate_loss_weight < 0.0:
-            raise ValueError(
-                "--few-step-intermediate-loss-weight must be non-negative."
-            )
-    elif args.base_checkpoint is not None:
-        raise ValueError("--base-checkpoint requires --model-kind=few_step_refiner.")
-    elif args.few_step_intermediate_loss_weight != 0.0:
-        raise ValueError(
-            "--few-step-intermediate-loss-weight requires "
-            "--model-kind=few_step_refiner."
-        )
-    benchmark_started_at = datetime.now(timezone.utc).isoformat()
+    benchmark_started_at = datetime.now(UTC).isoformat()
+    if args.epochs <= 0:
+        raise ValueError("epochs must be positive")
     if args.inference_batch_size <= 0 or args.inference_repeats <= 0:
         raise ValueError("inference batch size and repeats must be positive")
     if args.inference_warmup < 0:
@@ -338,35 +308,25 @@ def main(argv: list[str] | None = None) -> None:
         args.experiment,
         key=model_key,
         split="train",
-        split_seed=args.seed,
+        split_seed=args.split_seed,
         data_root=args.data_root,
         spectral=args.spectral,
         width_size=args.width_size,
         depth=args.depth,
         model_kind=args.model_kind,
         gcn_residual_scale=args.gcn_residual_scale,
-        few_step_steps=args.few_step_steps,
-        few_step_kappa=args.few_step_kappa,
-        few_step_width_size=args.few_step_width_size,
-        few_step_depth=args.few_step_depth,
-        few_step_control_mode=args.few_step_control_mode,
-        few_step_condition_on_base=args.few_step_condition_on_base,
-        few_step_heat_schedule=args.few_step_heat_schedule,
-        few_step_velocity_scale=args.few_step_velocity_scale,
-        few_step_freeze_base=args.few_step_freeze_base,
+        gcn_propagation_mode=args.gcn_propagation_mode,
+        operator_permutation_seed=args.operator_permutation_seed,
     )
-    if args.model_kind == "few_step_refiner":
-        base_checkpoint = args.base_checkpoint.expanduser().resolve()
-        loaded_base = train_loop.load_model(base_checkpoint, model.base)
-        model = eqx.tree_at(lambda candidate: candidate.base, model, loaded_base)
     use_spectral = train_ds.spectral_basis is not None
-    requested_batch_size = spec.batch_size if args.batch_size is None else args.batch_size
+    requested_batch_size = (
+        spec.batch_size if args.batch_size is None else args.batch_size
+    )
     batch_size = min(requested_batch_size, len(train_ds))
     dataset_type = spec.dataset
     dataset_kwargs = {
-        "split_seed": args.seed,
+        "split_seed": args.split_seed,
         "spectral": use_spectral,
-        "laplacian_kind": spec.laplacian_kind,
     }
     val_ds = dataset_type(data_root=args.data_root, split="val", **dataset_kwargs)
     test_ds = dataset_type(data_root=args.data_root, split="test", **dataset_kwargs)
@@ -378,53 +338,15 @@ def main(argv: list[str] | None = None) -> None:
         smooth_tau=args.smooth_tau,
     )
 
-    common_loss_kwargs = {
-        "temps": args.temps,
-        "normalize_distances": args.normalize_distances,
-        "kernel_normalization": args.kernel_normalization,
-        "normalize_drift": args.normalize_drift,
+    loss_fn = partial(
+        drifting_loss,
+        geometry=geometry,
+        temps=args.temps,
+        normalize_distances=args.normalize_distances,
+        kernel_normalization=args.kernel_normalization,
+        normalize_drift=args.normalize_drift,
         **loss_kwargs,
-    }
-    if args.componentwise_hodge_loss:
-        if not (
-            args.experiment == "ocean"
-            and args.geometry == "hodge"
-            and args.model_kind == "hodge_decomposed_gcn"
-        ):
-            raise ValueError(
-                "--componentwise-hodge-loss requires ocean, --geometry hodge, "
-                "and --model-kind hodge_decomposed_gcn."
-            )
-        component_eigenvalues = tuple(
-            train_ds.eigenpairs[f"{name}_vals"]
-            for name in ("grad", "curl", "harm")
-            if train_ds.eigenpairs[f"{name}_vals"].size > 0
-        )
-        component_geometries = tuple(
-            SpectralHodgeCochainGeometry(
-                values,
-                metric_alpha=args.metric_alpha,
-                smooth_tau=args.smooth_tau,
-            )
-            for values in component_eigenvalues
-        )
-        loss_fn = partial(
-            componentwise_drifting_loss,
-            geometries=component_geometries,
-            component_sizes=tuple(len(values) for values in component_eigenvalues),
-            **common_loss_kwargs,
-        )
-    elif args.model_kind == "few_step_refiner" and (
-        args.few_step_intermediate_loss_weight > 0.0
-    ):
-        loss_fn = partial(
-            trajectory_drifting_loss,
-            geometry=geometry,
-            intermediate_weight=args.few_step_intermediate_loss_weight,
-            **common_loss_kwargs,
-        )
-    else:
-        loss_fn = partial(drifting_loss, geometry=geometry, **common_loss_kwargs)
+    )
     output_transform = val_ds.inverse_transform if use_spectral else None
     metric_device = (
         ("cuda" if jax.default_backend() == "gpu" else "cpu")
@@ -438,9 +360,7 @@ def main(argv: list[str] | None = None) -> None:
         resample_target = spec.task == "analytic_to_analytic"
         released_samples = 512 if resample_target else len(dataset)
         samples = (
-            released_samples
-            if args.metric_samples is None
-            else args.metric_samples
+            released_samples if args.metric_samples is None else args.metric_samples
         )
         repeats = 1 if args.metric_repeats is None else args.metric_repeats
         if samples <= 0 or repeats <= 0:
@@ -481,12 +401,10 @@ def main(argv: list[str] | None = None) -> None:
         selection_time_s += time.perf_counter() - start
         return float(metrics["w1_mean"])
 
-    original_evaluate = train_loop.evaluate
-
     def measured_evaluate(*evaluate_args, **evaluate_kwargs):
         nonlocal loss_evaluation_time_s
         start = time.perf_counter()
-        value = original_evaluate(*evaluate_args, **evaluate_kwargs)
+        value = evaluate(*evaluate_args, **evaluate_kwargs)
         jax.block_until_ready(jnp.asarray(value))
         loss_evaluation_time_s += time.perf_counter() - start
         return value
@@ -497,7 +415,6 @@ def main(argv: list[str] | None = None) -> None:
         batch_size,
         independent_fields=spec.task == "empirical_to_empirical",
     )
-    train_loop.evaluate = measured_evaluate
     persistent_checkpoint = args.checkpoint_path
     if persistent_checkpoint is None and args.benchmark_json is not None:
         persistent_checkpoint = args.benchmark_json.with_suffix(".eqx")
@@ -506,43 +423,34 @@ def main(argv: list[str] | None = None) -> None:
         persistent_checkpoint.parent.mkdir(parents=True, exist_ok=True)
         checkpoint_context = nullcontext(None)
     else:
-        checkpoint_context = tempfile.TemporaryDirectory(
-            prefix="topological-drifting-"
+        checkpoint_context = tempfile.TemporaryDirectory(prefix="topological-drifting-")
+
+    with checkpoint_context as tmpdir:
+        checkpoint_path = (
+            persistent_checkpoint
+            if persistent_checkpoint is not None
+            else Path(tmpdir) / "best.eqx"
         )
-
-    try:
-        with checkpoint_context as tmpdir:
-            checkpoint_path = (
-                persistent_checkpoint
-                if persistent_checkpoint is not None
-                else Path(tmpdir) / "best.eqx"
+        optimizer = optax.adamw(args.lr, weight_decay=args.weight_decay)
+        if grad_clip is not None:
+            optimizer = optax.chain(
+                optax.clip_by_global_norm(grad_clip),
+                optimizer,
             )
-            if args.optimizer == "adamw":
-                optimizer = optax.adamw(
-                    args.lr, weight_decay=args.weight_decay
-                )
-            else:
-                optimizer = optax.adam(args.lr)
-            if grad_clip is not None:
-                optimizer = optax.chain(
-                    optax.clip_by_global_norm(grad_clip), optimizer
-                )
-
-            checkpoint_model, final_model, _opt_state, history = train(
-                model,
-                train_loader,
-                loss_fn,
-                optimizer=optimizer,
-                key=train_key,
-                val_loader=make_eval_loader(val_ds, batch_size),
-                test_loader=make_eval_loader(test_ds, batch_size),
-                epochs=args.epochs,
-                checkpoint_path=checkpoint_path,
-                selection_fn=validation_endpoint_metric,
-                progress=True,
-            )
-    finally:
-        train_loop.evaluate = original_evaluate
+        checkpoint_model, final_model, _opt_state, history = train(
+            model,
+            train_loader,
+            loss_fn,
+            optimizer=optimizer,
+            key=train_key,
+            val_loader=make_eval_loader(val_ds, batch_size),
+            test_loader=make_eval_loader(test_ds, batch_size),
+            epochs=args.epochs,
+            checkpoint_path=checkpoint_path,
+            selection_fn=validation_endpoint_metric,
+            evaluation_fn=measured_evaluate,
+            progress=True,
+        )
     _block_tree((checkpoint_model, final_model))
     train_time_s = time.perf_counter() - train_start
     train_memory = _memory_stats()
@@ -605,29 +513,28 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Best checkpoint epoch: {best_epoch}/{args.epochs}")
     print("Checkpoint:")
     selection_name = "W2_4" if args.experiment == "single_cell" else "W1"
-    print(
-        f"  val {selection_name}:     "
-        f"{history['selection'][best_epoch - 1]:.6g}"
-    )
+    print(f"  val {selection_name}:     {history['selection'][best_epoch - 1]:.6g}")
     print(f"  val loss:   {history['val'][best_epoch - 1]:.6g}")
     print(f"  test loss:  {history['test'][0]:.6g}")
     if args.experiment == "single_cell":
-        print(f"  W1_4:       {checkpoint_metrics['W1_4']:.6g}")
+        print(f"  Sinkhorn-1 day 4: {checkpoint_metrics['W1_4']:.6g}")
         print(f"  W2_4:       {checkpoint_metrics['W2_4']:.6g}")
     else:
-        print(f"  W1:         {format_endpoint_metric(checkpoint_metrics, 'w1')}")
-        print(f"  sqrt-W2:    {format_endpoint_metric(checkpoint_metrics, 'sqrt_w2')}")
+        print(f"  Sinkhorn-1: {format_endpoint_metric(checkpoint_metrics, 'w1')}")
+        print(
+            f"  sqrt Sinkhorn-2: {format_endpoint_metric(checkpoint_metrics, 'sqrt_w2')}"
+        )
     print("Final epoch:")
     print(f"  val {selection_name}:     {history['selection'][-1]:.6g}")
     print(f"  train loss: {history['train_epoch'][-1]:.6g}")
     print(f"  val loss:   {history['val'][-1]:.6g}")
     print(f"  test loss:  {history['test_final'][0]:.6g}")
     if args.experiment == "single_cell":
-        print(f"  W1_4:       {final_metrics['W1_4']:.6g}")
+        print(f"  Sinkhorn-1 day 4: {final_metrics['W1_4']:.6g}")
         print(f"  W2_4:       {final_metrics['W2_4']:.6g}")
     else:
-        print(f"  W1:         {format_endpoint_metric(final_metrics, 'w1')}")
-        print(f"  sqrt-W2:    {format_endpoint_metric(final_metrics, 'sqrt_w2')}")
+        print(f"  Sinkhorn-1: {format_endpoint_metric(final_metrics, 'w1')}")
+        print(f"  sqrt Sinkhorn-2: {format_endpoint_metric(final_metrics, 'sqrt_w2')}")
     print("Timing:")
     print(f"  train:     {train_time_s:.3f}s")
     print(f"  inference: {metric_time_s:.3f}s")
@@ -656,9 +563,9 @@ def main(argv: list[str] | None = None) -> None:
                 test_ds.as_array_dict()[str(source_name)], dtype=jnp.float32
             )
             repeats = int(np.ceil(args.inference_batch_size / source.shape[0]))
-            inference_inputs = jnp.tile(
-                source, (repeats,) + (1,) * (source.ndim - 1)
-            )[: args.inference_batch_size]
+            inference_inputs = jnp.tile(source, (repeats,) + (1,) * (source.ndim - 1))[
+                : args.inference_batch_size
+            ]
             inference_source = f"tiled_test_{source_name}"
         inference_inputs = jax.device_put(inference_inputs)
 
@@ -677,6 +584,7 @@ def main(argv: list[str] | None = None) -> None:
         inference_memory = _memory_stats()
 
         device = jax.devices()[0]
+
         def endpoint_metrics(metrics):
             if args.experiment == "single_cell":
                 return {
@@ -695,21 +603,29 @@ def main(argv: list[str] | None = None) -> None:
             "status": "complete",
             "baseline": method,
             "method": method,
+            "variant": args.variant_id,
             "task": args.experiment,
             "started_at": benchmark_started_at,
             "host": socket.gethostname(),
-            **_git_provenance(),
+            **git_provenance(REPO_ROOT),
             "configuration": {
                 **vars(args),
                 "drift_estimator": "paper",
                 "frame": "spectral" if use_spectral else "standard",
-                "laplacian_kind": spec.laplacian_kind,
-                "mass_weighted_spectral_frame": (
-                    args.experiment == "traffic"
-                    and spec.laplacian_kind == "hodge_norm"
-                    and use_spectral
-                ),
+                "splits": {
+                    "train": train_ds.split_metadata,
+                    "val": val_ds.split_metadata,
+                    "test": test_ds.split_metadata,
+                },
                 "endpoint_protocol": "released_tfm",
+                "metric_protocol": {
+                    "blur": args.metric_blur,
+                    "debias": True,
+                    "implementation": "geomloss.SamplesLoss",
+                    "interpretation": "debiased Sinkhorn divergence, not exact Wasserstein distance",
+                    "p1_scaling": 0.5,
+                    "p2_scaling": args.metric_p2_scaling,
+                },
                 "sinkhorn_p2_scaling": args.metric_p2_scaling,
                 "resolved_metric_samples": metric_samples,
                 "resolved_metric_repeats": metric_repeats,
@@ -717,32 +633,44 @@ def main(argv: list[str] | None = None) -> None:
                 "resolved_metric_device": metric_device,
                 "resolved_batch_size": batch_size,
                 "resolved_width_size": (
-                    spec.width_size
-                    if args.width_size is None
-                    else args.width_size
+                    spec.width_size if args.width_size is None else args.width_size
                 ),
-                "resolved_depth": (
-                    spec.depth if args.depth is None else args.depth
-                ),
+                "resolved_depth": (spec.depth if args.depth is None else args.depth),
                 "resolved_model_kind": (
                     spec.model if args.model_kind is None else args.model_kind
                 ),
+                "graph_operator": (
+                    graph_operator_metadata(
+                        train_ds,
+                        permutation_seed=args.operator_permutation_seed,
+                        residual_scale=args.gcn_residual_scale,
+                        propagation_mode=args.gcn_propagation_mode,
+                    )
+                    if (spec.model if args.model_kind is None else args.model_kind)
+                    == "gcn"
+                    else None
+                ),
             },
             "parameter_count": _parameter_count(checkpoint_model),
+            "active_parameter_count": _active_parameter_count(
+                checkpoint_model,
+                residual_scale=args.gcn_residual_scale,
+                propagation_mode=args.gcn_propagation_mode,
+            ),
+            "graph_term_diagnostics": _graph_term_diagnostics(
+                checkpoint_model,
+                inference_inputs,
+            ),
             "training": {
                 "seconds": max(
                     0.0,
-                    train_time_s
-                    - loss_evaluation_time_s
-                    - selection_time_s,
+                    train_time_s - loss_evaluation_time_s - selection_time_s,
                 ),
                 "wall_seconds_including_validation": train_time_s,
                 "loss_evaluation_seconds": loss_evaluation_time_s,
                 "selection_seconds": selection_time_s,
                 "epochs": args.epochs,
-                "optimizer_updates": (
-                    args.epochs * train_loader.steps_per_epoch
-                ),
+                "optimizer_updates": (args.epochs * train_loader.steps_per_epoch),
                 "batch_size": batch_size,
                 "peak_memory_bytes": (
                     None
@@ -763,28 +691,14 @@ def main(argv: list[str] | None = None) -> None:
                 if persistent_checkpoint is None
                 else {
                     "path": str(persistent_checkpoint),
-                    "sha256": hashlib.sha256(
-                        persistent_checkpoint.read_bytes()
-                    ).hexdigest(),
+                    "sha256": file_sha256(persistent_checkpoint),
                 }
             ),
             "inference": {
-                "measurement": (
-                    (
-                        "frozen_base_plus_few_step_refiner"
-                        if args.few_step_freeze_base
-                        else "fine_tuned_base_plus_few_step_refiner"
-                    )
-                    if args.model_kind == "few_step_refiner"
-                    else "one_step_generator"
-                ),
+                "measurement": "one_step_generator",
                 "batch_size": args.inference_batch_size,
                 "source": inference_source,
-                "solver_steps": (
-                    args.few_step_steps + 1
-                    if args.model_kind == "few_step_refiner"
-                    else 1
-                ),
+                "solver_steps": 1,
                 "warmup": args.inference_warmup,
                 "repeats": args.inference_repeats,
                 "compile_seconds": compile_time_s,
@@ -806,7 +720,7 @@ def main(argv: list[str] | None = None) -> None:
                 "device": device.device_kind,
                 "platform_version": device.client.platform_version,
             },
-            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": datetime.now(UTC).isoformat(),
         }
         args.benchmark_json.parent.mkdir(parents=True, exist_ok=True)
         args.benchmark_json.write_text(

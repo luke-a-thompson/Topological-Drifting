@@ -1,3 +1,5 @@
+"""Tests for the two model families used by the paper suite."""
+
 from __future__ import annotations
 
 import equinox as eqx
@@ -5,251 +7,146 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
+import pytest
 
 from topological_drifting.models import (
-    FewStepDriftingRefiner,
     GCN,
     GCNReadout,
     GraphConvolution,
-    HodgeDecomposedGCNReadout,
-    HodgeProjectedReadout,
-    ResidualMap,
+    ResidualNN,
     normalized_adjacency,
+    swiglu,
 )
 
 
-def test_normalized_adjacency_adds_self_loops() -> None:
-    adjacency = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.float32)
-
-    support = normalized_adjacency(adjacency)
-
-    assert np.allclose(support, [[0.5, 0.5], [0.5, 0.5]])
+def test_swiglu_has_expected_value_and_shape() -> None:
+    inputs = jnp.asarray([[0.0, 1.0, 2.0, 3.0]])
+    expected = jax.nn.silu(inputs[:, :2]) * inputs[:, 2:]
+    assert np.allclose(swiglu(inputs), expected)
 
 
-def test_graph_convolution_supports_flat_graph_signal() -> None:
-    propagation = jnp.eye(3, dtype=jnp.float32)
-    layer = GraphConvolution(1, 2, propagation, key=jr.PRNGKey(0))
-
-    y = layer(jnp.ones((3,), dtype=jnp.float32))
-
-    assert y.shape == (3, 2)
-    assert np.isfinite(y).all()
-
-
-def test_graph_convolution_keeps_identity_term_with_zero_propagation() -> None:
-    layer = GraphConvolution(
-        1,
-        2,
-        jnp.zeros((3, 3), dtype=jnp.float32),
-        key=jr.PRNGKey(0),
-    )
-    x = jnp.arange(3, dtype=jnp.float32)
-
-    y = layer(x)
-    expected = jax.vmap(layer.self_linear)(x[:, None])
-
-    assert np.allclose(y, expected)
+@pytest.mark.parametrize(
+    ("dimensions", "depth"),
+    [((0, 2, 3), 1), ((2, 0, 3), 1), ((2, 3, 0), 1), ((2, 3, 4), 0)],
+)
+def test_residual_nn_rejects_invalid_sizes(
+    dimensions: tuple[int, int, int], depth: int
+) -> None:
+    with pytest.raises(ValueError):
+        ResidualNN(*dimensions, depth, key=jr.PRNGKey(0))
 
 
-def test_diagonal_graph_support_matches_dense_matrix() -> None:
-    diagonal = jnp.asarray([0.0, 0.5, 2.0], dtype=jnp.float32)
+def test_residual_nn_is_jittable() -> None:
+    model = ResidualNN(5, 3, 8, 3, key=jr.PRNGKey(0))
+    output = eqx.filter_jit(model)(jnp.arange(5, dtype=jnp.float32))
+    assert output.shape == (3,)
+    assert np.isfinite(output).all()
+
+
+def test_normalized_adjacency_matches_manual_path_graph() -> None:
+    adjacency = jnp.asarray([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    with_loops = np.asarray(adjacency) + np.eye(3)
+    degree = with_loops.sum(axis=1)
+    expected = with_loops / np.sqrt(degree[:, None] * degree[None, :])
+    assert np.allclose(normalized_adjacency(adjacency), expected)
+
+
+@pytest.mark.parametrize("shape", [(2, 3), (2, 2, 1)])
+def test_normalized_adjacency_rejects_non_square_inputs(shape: tuple[int, ...]) -> None:
+    with pytest.raises(ValueError, match="square"):
+        normalized_adjacency(jnp.zeros(shape))
+
+
+def test_graph_convolution_dense_and_diagonal_support_agree() -> None:
+    diagonal = jnp.asarray([0.25, 0.5, 0.75], dtype=jnp.float32)
     vector_layer = GraphConvolution(1, 2, diagonal, key=jr.PRNGKey(0))
     dense_layer = GraphConvolution(1, 2, jnp.diag(diagonal), key=jr.PRNGKey(0))
-    x = jnp.arange(3, dtype=jnp.float32)
+    signal = jnp.asarray([1.0, -2.0, 3.0])
+    assert np.allclose(vector_layer(signal), dense_layer(signal))
 
-    assert np.allclose(vector_layer(x), dense_layer(x))
+
+def test_graph_convolution_validates_input_shape() -> None:
+    layer = GraphConvolution(1, 1, jnp.eye(3), key=jr.PRNGKey(0))
+    with pytest.raises(ValueError, match="node dimension"):
+        layer(jnp.ones((4,)))
+    with pytest.raises(ValueError, match="expects shape"):
+        layer(jnp.ones((3, 1, 1)))
 
 
-def test_gcn_maps_flat_signal_to_flat_signal_and_jits() -> None:
-    adjacency = jnp.asarray(
-        [[0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
-        dtype=jnp.float32,
+def test_gcn_is_jittable_for_scalar_graph_signals() -> None:
+    model = GCN(
+        4,
+        4,
+        8,
+        2,
+        propagation=jnp.eye(4),
+        key=jr.PRNGKey(0),
     )
-    model = GCN(3, 3, width_size=4, depth=2, adjacency=adjacency, key=jr.PRNGKey(0))
-    x = jnp.arange(3, dtype=jnp.float32)
-
-    y = model(x)
-    compiled_y = eqx.filter_jit(lambda model, x: model(x))(model, x)
-
-    assert y.shape == (3,)
-    assert compiled_y.shape == (3,)
-    assert np.isfinite(compiled_y).all()
+    output = eqx.filter_jit(model)(jnp.arange(4, dtype=jnp.float32))
+    assert output.shape == (4,)
+    assert np.isfinite(output).all()
 
 
-def test_gcn_graph_support_is_not_a_trainable_leaf() -> None:
-    adjacency = jnp.eye(3, dtype=jnp.float32)
-    model = GCN(3, 3, width_size=4, depth=1, adjacency=adjacency, key=jr.PRNGKey(0))
+def test_gcn_requires_exactly_one_compatible_graph_support() -> None:
+    kwargs = dict(in_size=3, out_size=3, width_size=4, depth=1, key=jr.PRNGKey(0))
+    with pytest.raises(ValueError, match="exactly one"):
+        GCN(**kwargs)
+    with pytest.raises(ValueError, match="exactly one"):
+        GCN(**kwargs, adjacency=jnp.eye(3), propagation=jnp.eye(3))
+    with pytest.raises(ValueError, match="graph size"):
+        GCN(3, 3, 4, 1, propagation=jnp.eye(4), key=jr.PRNGKey(0))
 
-    trainable_leaves = jax.tree.leaves(eqx.filter(model, eqx.is_inexact_array))
 
-    assert trainable_leaves
-    assert all(leaf.shape != (3, 3) for leaf in trainable_leaves)
-
-
-def test_gcn_readout_maps_graph_signal_to_graph_signal() -> None:
+def test_gcn_readout_starts_as_its_mlp_and_graph_off_is_exact() -> None:
+    signal = jr.normal(jr.PRNGKey(1), (5,))
     model = GCNReadout(
-        3,
-        3,
-        width_size=4,
-        depth=1,
-        propagation=jnp.eye(3, dtype=jnp.float32),
+        5,
+        5,
+        8,
+        2,
+        propagation=jnp.eye(5),
         key=jr.PRNGKey(0),
+        residual_scale=0.1,
     )
-
-    y = model(jnp.arange(3, dtype=jnp.float32))
-
-    assert y.shape == (3,)
-    assert np.isfinite(y).all()
-    assert np.allclose(y, model.readout(jnp.arange(3, dtype=jnp.float32)))
-
-
-def test_hodge_decomposed_gcn_keeps_components_separate_and_jits() -> None:
-    model = HodgeDecomposedGCNReadout(
-        (
-            jnp.asarray([0.1, 0.2], dtype=jnp.float32),
-            jnp.asarray([0.3, 0.4, 0.5], dtype=jnp.float32),
-        ),
-        width_size=8,
-        depth=2,
+    graph_off = GCNReadout(
+        5,
+        5,
+        8,
+        2,
+        propagation=jnp.eye(5),
         key=jr.PRNGKey(0),
+        residual_scale=0.0,
     )
-    x = jnp.arange(5, dtype=jnp.float32)
-    changed_curl = x.at[2:].add(10.0)
-    changed_gradient = x.at[:2].add(10.0)
-
-    y = model(x)
-    compiled_y = eqx.filter_jit(lambda candidate, value: candidate(value))(model, x)
-
-    assert y.shape == x.shape
-    assert np.allclose(y, compiled_y)
-    assert np.allclose(model(x)[:2], model(changed_curl)[:2])
-    assert np.allclose(model(x)[2:], model(changed_gradient)[2:])
-
-
-def test_hodge_decomposed_gcn_matches_full_gcn_parameter_budget() -> None:
-    full = GCNReadout(
-        500,
-        500,
-        width_size=256,
-        depth=3,
-        propagation=jnp.ones(500, dtype=jnp.float32),
-        key=jr.PRNGKey(0),
-    )
-    decomposed = HodgeDecomposedGCNReadout(
-        (
-            jnp.ones(94, dtype=jnp.float32),
-            jnp.ones(406, dtype=jnp.float32),
-        ),
-        width_size=256,
-        depth=3,
-        key=jr.PRNGKey(1),
-    )
-
-    def parameter_count(model) -> int:
-        return sum(
-            leaf.size
-            for leaf in jax.tree.leaves(eqx.filter(model, eqx.is_inexact_array))
+    assert np.allclose(model.graph(signal), 0.0)
+    assert np.allclose(model(signal), model.readout(signal))
+    assert np.array_equal(graph_off(signal), graph_off.readout(signal))
+    with pytest.raises(ValueError, match="non-negative"):
+        GCNReadout(
+            5,
+            5,
+            8,
+            2,
+            propagation=jnp.eye(5),
+            key=jr.PRNGKey(0),
+            residual_scale=-0.1,
         )
 
-    full_count = parameter_count(full)
-    decomposed_count = parameter_count(decomposed)
 
-    assert decomposed.component_width == 205
-    assert abs(decomposed_count - full_count) / full_count < 0.002
-
-
-def test_hodge_projected_readout_constrains_output_without_new_parameters() -> None:
-    readout = ResidualMap(3, 3, width_size=4, depth=2, key=jr.PRNGKey(0))
-    basis = jnp.asarray([[1.0], [0.0], [0.0]], dtype=jnp.float32)
-    projected = HodgeProjectedReadout(readout, basis)
-    x = jnp.arange(3, dtype=jnp.float32)
-
-    y = projected(x)
-    compiled_y = eqx.filter_jit(lambda model, value: model(value))(projected, x)
-
-    assert np.allclose(y, compiled_y)
-    assert np.allclose(y[1:], 0.0)
-    assert sum(
-        leaf.size
-        for leaf in jax.tree.leaves(eqx.filter(projected, eqx.is_inexact_array))
-    ) == sum(
-        leaf.size
-        for leaf in jax.tree.leaves(eqx.filter(readout, eqx.is_inexact_array))
+def test_zero_propagation_retains_a_trainable_pointwise_branch() -> None:
+    signal = jr.normal(jr.PRNGKey(1), (5,))
+    model = GCNReadout(
+        5,
+        5,
+        8,
+        2,
+        propagation=jnp.zeros((5, 5)),
+        key=jr.PRNGKey(0),
+        residual_scale=0.1,
     )
-
-
-def test_residual_map_adds_learned_displacement() -> None:
-    model = ResidualMap(3, 3, width_size=4, depth=2, key=jr.PRNGKey(0))
-    x = jnp.arange(3, dtype=jnp.float32)
-
-    y = model(x)
-
-    assert y.shape == x.shape
-    assert np.isfinite(y).all()
-    assert np.allclose(y - x, model.displacement(x))
-
-
-def test_few_step_refiner_has_exact_euclidean_control_and_heat_effect() -> None:
-    base = ResidualMap(3, 3, width_size=4, depth=2, key=jr.PRNGKey(0))
-    operator = jnp.asarray([0.0, 1.0, 2.0], dtype=jnp.float32)
-    euclidean = FewStepDriftingRefiner(
-        base,
-        3,
-        width_size=4,
-        depth=2,
-        operator=operator,
-        steps=4,
-        kappa=0.0,
-        key=jr.PRNGKey(1),
+    pointwise_weight = model.graph.layers[-1].self_linear.weight
+    model = eqx.tree_at(
+        lambda candidate: candidate.graph.layers[-1].self_linear.weight,
+        model,
+        jnp.ones_like(pointwise_weight),
     )
-    topological = FewStepDriftingRefiner(
-        base,
-        3,
-        width_size=4,
-        depth=2,
-        operator=operator,
-        steps=4,
-        kappa=1.0,
-        key=jr.PRNGKey(1),
-    )
-    x = jnp.asarray([1.0, 2.0, 3.0], dtype=jnp.float32)
-    base_output = base(x)
-
-    trajectory = topological.trajectory(x)
-    assert len(trajectory) == 4
-    assert np.allclose(trajectory[-1], topological(x))
-    assert np.allclose(euclidean(x), base_output)
-    assert np.allclose(
-        topological(x),
-        base_output * jnp.exp(-operator),
-        rtol=1e-5,
-        atol=1e-5,
-    )
-    assert np.allclose(
-        eqx.filter_jit(lambda model, value: model(value))(topological, x),
-        topological(x),
-    )
-
-
-def test_few_step_refiner_supports_untied_base_conditioned_controls() -> None:
-    base = ResidualMap(3, 3, width_size=4, depth=2, key=jr.PRNGKey(0))
-    model = FewStepDriftingRefiner(
-        base,
-        3,
-        width_size=4,
-        depth=2,
-        operator=jnp.asarray([0.0, 1.0, 2.0], dtype=jnp.float32),
-        steps=3,
-        kappa=0.5,
-        control_mode="untied",
-        condition_on_base=True,
-        heat_schedule="frontloaded",
-        key=jr.PRNGKey(1),
-    )
-    x = jnp.asarray([1.0, 2.0, 3.0], dtype=jnp.float32)
-
-    assert isinstance(model.control, tuple)
-    assert len(model.control) == 3
-    assert model.control[0].input_layer.weight.shape[1] == 7
-    assert model(x).shape == x.shape
-    assert np.isfinite(model(x)).all()
+    assert not np.allclose(model.graph(signal), 0.0)
