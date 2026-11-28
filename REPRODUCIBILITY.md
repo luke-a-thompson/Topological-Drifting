@@ -59,3 +59,18 @@ sha256sum paper_results/neurips-workshop-v1-checkpoints.tar.gz > paper_results/n
 ```
 
 Store this archive in the workshop artifact service or another durable release location and record the public URL and checksum in the evidence provenance file before submission. The Git repository intentionally carries only compact evidence, not model checkpoints or verbose logs.
+
+## 7. Hyperparameter sweep (camera-ready addition)
+
+The α/τ sweep in Appendix A.7 runs outside the main suite from a clean worktree at the `neurips-workshop-v1-code` tag, so every record carries clean provenance:
+
+```bash
+git worktree add --detach ../td-sweep neurips-workshop-v1-code
+uv run --frozen --extra cuda python neureps_paper/run_sweep.py ../td-sweep paper_results/sweep-v1 3
+EXTRA=1 uv run --frozen --extra cuda python neureps_paper/run_sweep.py ../td-sweep paper_results/sweep-v1 3
+uv run --frozen --extra paper python neureps_paper/build_sweep_figure.py --suite paper_results/neurips-workshop-v1 --sweep paper_results/sweep-v1
+```
+
+A fourth command, `uv run --frozen --extra cuda python neureps_paper/run_brain_controls.py ../td-sweep paper_results/sweep-v1 3`, runs the brain GCN graph-off, pointwise, and permuted controls (30 records) shown in Figure 1c.
+
+The first command runs 306 MLP records (ten new (α, τ) cells × three tasks × ten seeds, plus seed-0 reproducibility checks). `EXTRA=1` adds ten fresh brain Euclidean baselines for the MLP and GCN and the brain GCN heat-smoothing checks. The figure script pairs each cell by seed with the suite's Euclidean runs and writes `neureps_paper/sweep_statistics.json` and `neureps_paper/figures/sweep.pdf`.

@@ -802,15 +802,23 @@ def _write_figures(rows: Sequence[Mapping[str, Any]], output_dir: Path) -> None:
     plt.close(figure)
 
     grouped = _by_variant(rows)
+    # Express every run as its change from the graph-off mean, in units of the
+    # graph-off run-to-run standard deviation (the scale used in Table 1).
+    reference = list(grouped["earthquakes_gcn_graph_off"].values())
+    center = statistics.fmean(reference)
+    scale = statistics.stdev(reference)
     groups = [
-        grouped["earthquakes_gcn_graph_off"],
-        grouped["earthquakes_gcn_pointwise"],
-        grouped["earthquakes_gcn_permuted"],
-        grouped["earthquakes_gcn_euclidean"],
+        {seed: (value - center) / scale for seed, value in grouped[name].items()}
+        for name in (
+            "earthquakes_gcn_graph_off",
+            "earthquakes_gcn_pointwise",
+            "earthquakes_gcn_permuted",
+            "earthquakes_gcn_euclidean",
+        )
     ]
     colors = [DISABLED, POINTWISE, PERMUTED, EUCLIDEAN]
     seeds = sorted(set.intersection(*(set(group) for group in groups)))
-    figure, axis = plt.subplots(figsize=(3.60, 1.38))
+    figure, axis = plt.subplots(figsize=(3.60, 0.95))
     for seed in seeds:
         values = [group[seed] for group in groups]
         axis.plot(
@@ -839,19 +847,16 @@ def _write_figures(rows: Sequence[Mapping[str, Any]], output_dir: Path) -> None:
             zorder=3,
         )
     all_values = np.asarray([[group[seed] for seed in seeds] for group in groups])
-    padding = max(0.01 * float(np.ptp(all_values)), 1e-4)
+    padding = 0.05 * float(np.ptp(all_values))
+    axis.axhline(0.0, color="#999999", linewidth=0.5, linestyle=":", zorder=0)
     axis.set_xticks(
         [0, 1, 2, 3],
-        [
-            "graph off\nEuclidean",
-            "pointwise\nEuclidean",
-            "permuted $L$\nEuclidean",
-            "native $L$\nEuclidean",
-        ],
+        ["graph off", "pointwise", "permuted $L$", "native $L$"],
     )
     axis.set_xlim(-0.35, 3.35)
     axis.set_ylim(float(all_values.min() - padding), float(all_values.max() + padding))
-    axis.set_ylabel(r"debiased Sinkhorn-1 (lower is better)")
+    axis.set_ylabel(r"$\Delta W_1$ (s.d.)")
+    axis.set_title("(b) Earthquakes", fontsize=8, pad=2)
     _style_axis(axis)
     figure.savefig(
         output_dir / "graph_control.pdf",

@@ -20,7 +20,7 @@ version: 0.1.0
 date-released: 2026-08-28
 preferred-citation:
   type: conference-paper
-  title: "Euclidean Drifting as a Baseline for Topological Generative Modelling"
+  title: "Euclidean Drifting is a Strong Topological Baseline"
   authors:
     - family-names: Thompson
       given-names: Luke
