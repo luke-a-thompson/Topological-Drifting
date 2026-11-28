@@ -9,13 +9,13 @@ Topological flow matching and Schrödinger bridge models build the Hodge Laplaci
 
 ![Hodge-loss sweep and predictor controls](docs/key_result.png)
 
-*Figure 1 of the paper. All panels show changes in W₁ in run-to-run standard deviations; lower is better. (a) Hodge minus Euclidean loss across the two Hodge hyperparameters (blue: Hodge better; the box marks the default; ∗: p < 0.05). (b, c) GCN predictors relative to a predictor without its graph branch. The true graph (native L) is never better than a randomly permuted one.*
+*Figure 1 of the paper. All panels show changes in W₁ in run-to-run standard deviations; lower is better. (a) Hodge minus Euclidean loss across the two Hodge hyperparameters (blue: Hodge better; the box marks the default; ∗: p < 0.05). (b, c) GCN predictors relative to a predictor without its graph branch. Native and permuted L do not differ significantly.*
 
 ## Main results
 
 - **The Hodge loss does not help.** It never improves significantly in seven matched comparisons on five benchmarks (ten seeds each), and on traffic it is slightly but significantly worse. Sweeping its two hyperparameters finds no setting that helps consistently: effects that appear on one task reverse on another, and the largest gain (brain, MLP) disappears with the GCN.
-- **The true graph does not matter.** In the predictor, a randomly permuted Laplacian works just as well as the true one, on earthquakes (p = 0.83) and on brain (p = 0.98).
-- **Euclidean Drifting beats I-TFM on brain data.** With the GCN predictor it reaches W₁ = 6.06 vs. 6.41 for our I-TFM reproduction and is lower for 99 of 100 seed pairs. The same model without its graph branch does as well (5.99), so the gain needs no topology. Drifting samples with one network evaluation instead of 1,000.
+- **Permuting the graph has no effect.** Replacing the predictor's Laplacian with a random permutation does not change W₁ on earthquakes (p = 0.83) or brain (p = 0.98).
+- **Euclidean Drifting beats I-TFM on brain data.** With the GCN predictor it reaches W₁ = 6.06 vs. 6.41 for our I-TFM reproduction and is lower for 99 of 100 seed pairs. The same model without its graph branch does as well (5.99), so the improvement does not depend on the graph. Drifting samples with one network evaluation instead of 1,000.
 
 ## Install
 
