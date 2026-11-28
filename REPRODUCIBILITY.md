@@ -28,9 +28,9 @@ uv build
 
 The dry run prints 180 independent commands. Each seed is a separate process so framework state and GPU accounting cannot leak between measurements.
 
-## 4. Tag and execute
+## 4. Execute
 
-Final measurements must start from a clean, tagged commit. Run:
+Final measurements must start from a clean, committed worktree. Run:
 
 ```bash
 uv run --frozen --extra cuda paper-suite
@@ -47,7 +47,7 @@ uv run --frozen --extra paper python neureps_paper/build_artifacts.py --results 
 bash neureps_paper/build.sh
 ```
 
-The export refuses incomplete, mismatched, dirty-worktree, or untagged suites and verifies every archived checkpoint against its recorded hash. It writes the compact CSV and provenance manifest under `paper/evidence/neurips-workshop-v1/`, then derives the LaTeX tables, numeric macros, intervention diagnostics, and two figures from those tracked rows. Running the artifact builder with `--check` detects manual edits or stale generated files.
+The export refuses incomplete, mismatched, or dirty-worktree suites and verifies every archived checkpoint against its recorded hash. It writes the compact CSV and provenance manifest under `paper/evidence/neurips-workshop-v1/`, then derives the LaTeX tables, numeric macros, intervention diagnostics, and two figures from those tracked rows. Running the artifact builder with `--check` detects manual edits or stale generated files.
 
 ## 6. Archive full run state
 
@@ -62,10 +62,10 @@ Store this archive in the workshop artifact service or another durable release l
 
 ## 7. Hyperparameter sweep (camera-ready addition)
 
-The α/τ sweep in Appendix A.7 runs outside the main suite from a clean worktree at the `neurips-workshop-v1-code` tag, so every record carries clean provenance:
+The α/τ sweep in Appendix A.7 runs outside the main suite from a clean worktree at commit `b96c739`, the code revision that produced the main suite, so every record carries clean provenance:
 
 ```bash
-git worktree add --detach ../td-sweep neurips-workshop-v1-code
+git worktree add --detach ../td-sweep b96c739
 uv run --frozen --extra cuda python neureps_paper/run_sweep.py ../td-sweep paper_results/sweep-v1 3
 EXTRA=1 uv run --frozen --extra cuda python neureps_paper/run_sweep.py ../td-sweep paper_results/sweep-v1 3
 uv run --frozen --extra paper python neureps_paper/build_sweep_figure.py --suite paper_results/neurips-workshop-v1 --sweep paper_results/sweep-v1

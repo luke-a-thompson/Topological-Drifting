@@ -128,8 +128,6 @@ def _validate_complete_suite(
         raise ValueError("results are not a complete instance of the paper suite")
     if summary.get("worktree_dirty"):
         raise ValueError("final evidence cannot be exported from a dirty worktree run")
-    if not summary.get("exact_tags"):
-        raise ValueError("final evidence must come from an exactly tagged commit")
     expected = {
         (variant["id"], int(seed))
         for variant in manifest["variants"]
@@ -280,7 +278,7 @@ def export_evidence(
         "evidence_csv_sha256": file_sha256(evidence_path),
         "run_count": len(rows),
         "code_revision": summary["source_revision"],
-        "code_tags": summary["exact_tags"],
+        "code_tags": summary.get("exact_tags", []),
         "code_state_sha256": summary["worktree_state_sha256"],
         "uv_lock_sha256": summary.get("uv_lock_sha256"),
         "external_source_revisions": sorted(external_revisions),

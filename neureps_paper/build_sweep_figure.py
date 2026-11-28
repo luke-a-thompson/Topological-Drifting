@@ -1,6 +1,6 @@
 """Summarize the alpha/tau sweep and draw its figure.
 
-Each sweep cell is paired by seed with the Euclidean run of the tagged suite.
+Each sweep cell is paired by seed with the Euclidean run of the main suite.
 Effects are reported in units of the Euclidean seed standard deviation.
 
     uv run --frozen --extra paper python neureps_paper/build_sweep_figure.py \

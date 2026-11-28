@@ -1,4 +1,4 @@
-"""Run the alpha/tau sweep (Appendix A) from a clean worktree at the tagged revision.
+"""Run the alpha/tau sweep (Appendix A) from a clean worktree at the suite's code revision (b96c739).
 
 Usage: python neureps_paper/run_sweep.py <clean-worktree> paper_results/sweep-v1 [workers]
 Set EXTRA=1 to run the brain baseline reruns and GCN heat-smoothing checks.
@@ -34,7 +34,7 @@ GRID = [
     for t in (0.0, 0.5, 2.0)
     if (a, t) not in {(0.0, 0.0), (0.1, 0.5)}
 ]
-# Reproducibility checks against the tagged suite: same configs, seed 0.
+# Reproducibility checks against the main suite: same configs, seed 0.
 CHECKS = [("euclidean", 0.1, 0.5), ("hodge", 0.1, 0.5)]
 
 
